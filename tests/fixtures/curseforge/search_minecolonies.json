@@ -1,0 +1,63 @@
+{
+  "data": [
+    {
+      "id": 245506,
+      "gameId": 432,
+      "name": "MineColonies",
+      "slug": "minecolonies",
+      "links": {
+        "websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/minecolonies",
+        "wikiUrl": "",
+        "issuesUrl": "https://github.com/ldtteam/minecolonies/issues",
+        "sourceUrl": "https://github.com/ldtteam/minecolonies"
+      },
+      "summary": "MineColonies is an interactive building mod that allows you to create your own thriving town within Minecraft.",
+      "status": 4,
+      "downloadCount": 57324810.0,
+      "isFeatured": false,
+      "primaryCategoryId": 424,
+      "categories": [],
+      "classId": 6,
+      "authors": [{"id": 1, "name": "Raycoms", "url": "https://www.curseforge.com/members/raycoms"}],
+      "logo": {
+        "id": 105111,
+        "modId": 245506,
+        "title": "logo.png",
+        "description": "",
+        "thumbnailUrl": "https://media.forgecdn.net/avatars/thumbnails/105/111/256/256/logo.png",
+        "url": "https://media.forgecdn.net/avatars/105/111/logo.png"
+      },
+      "screenshots": [],
+      "mainFileId": 6012345,
+      "latestFiles": [],
+      "latestFilesIndexes": [
+        {"gameVersion": "1.21.1", "fileId": 6012345, "filename": "minecolonies-1.1.1023-1.21.1-snapshot.jar", "releaseType": 2, "gameVersionTypeId": 77784, "modLoader": 6},
+        {"gameVersion": "1.20.1", "fileId": 5990001, "filename": "minecolonies-1.1.950-1.20.1.jar", "releaseType": 1, "gameVersionTypeId": 75125, "modLoader": 1},
+        {"gameVersion": "1.21.1", "fileId": 6012300, "filename": "minecolonies-1.1.1020-1.21.1.jar", "releaseType": 1, "gameVersionTypeId": 77784, "modLoader": 6},
+        {"gameVersion": "1.19.2", "fileId": 4500000, "filename": "minecolonies-1.0.1500-1.19.2.jar", "releaseType": 1, "gameVersionTypeId": 73407, "modLoader": 1}
+      ],
+      "dateCreated": "2016-07-28T18:33:04.39Z",
+      "dateModified": "2026-11-10T09:12:44.12Z",
+      "dateReleased": "2026-11-10T09:01:20.5Z",
+      "allowModDistribution": true,
+      "gamePopularityRank": 120,
+      "isAvailable": true,
+      "thumbsUpCount": 0
+    },
+    {
+      "id": 999001,
+      "gameId": 432,
+      "name": "Colony Addon",
+      "slug": "colony-addon",
+      "links": {"websiteUrl": "https://www.curseforge.com/minecraft/mc-mods/colony-addon"},
+      "summary": "An addon.",
+      "downloadCount": 1234,
+      "classId": 6,
+      "logo": null,
+      "latestFilesIndexes": [],
+      "allowModDistribution": false,
+      "isAvailable": true
+    }
+  ],
+  "pagination": {"index": 0, "pageSize": 20, "resultCount": 2, "totalCount": 37}
+}

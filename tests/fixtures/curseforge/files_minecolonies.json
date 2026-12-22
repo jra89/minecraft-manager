@@ -1,0 +1,66 @@
+{
+  "data": [
+    {
+      "id": 5990001,
+      "gameId": 432,
+      "modId": 245506,
+      "isAvailable": true,
+      "displayName": "minecolonies-1.1.950-1.20.1.jar",
+      "fileName": "minecolonies-1.1.950-1.20.1.jar",
+      "releaseType": 1,
+      "fileStatus": 4,
+      "hashes": [
+        {"value": "0f1e2d3c4b5a69788796a5b4c3d2e1f00f1e2d3c", "algo": 1},
+        {"value": "c3d2e1f00f1e2d3c4b5a6978", "algo": 2}
+      ],
+      "fileDate": "2026-10-02T11:00:00.000Z",
+      "fileLength": 22145020,
+      "downloadCount": 81234,
+      "downloadUrl": "https://edge.forgecdn.net/files/5990/1/minecolonies-1.1.950-1.20.1.jar",
+      "gameVersions": ["Forge", "1.20.1", "Server", "Client"],
+      "sortableGameVersions": [],
+      "dependencies": [
+        {"modId": 254268, "relationType": 3},
+        {"modId": 238222, "relationType": 2}
+      ],
+      "fileFingerprint": 123456789,
+      "modules": []
+    },
+    {
+      "id": 6012300,
+      "gameId": 432,
+      "modId": 245506,
+      "isAvailable": true,
+      "displayName": "minecolonies-1.1.1020-1.21.1",
+      "fileName": "minecolonies-1.1.1020-1.21.1.jar",
+      "releaseType": 1,
+      "fileStatus": 4,
+      "hashes": [{"value": "aa11bb22cc33dd44ee55ff66aa77bb88cc99dd00", "algo": 1}],
+      "fileDate": "2026-11-08T08:30:00.000Z",
+      "fileLength": 23001122,
+      "downloadCount": 4321,
+      "downloadUrl": "https://edge.forgecdn.net/files/6012/300/minecolonies-1.1.1020-1.21.1.jar",
+      "gameVersions": ["NeoForge", "1.21.1"],
+      "dependencies": [],
+      "isServerPack": false
+    },
+    {
+      "id": 4500000,
+      "gameId": 432,
+      "modId": 245506,
+      "isAvailable": true,
+      "displayName": "minecolonies-1.0.1500-1.19.2.jar",
+      "fileName": "minecolonies-1.0.1500-1.19.2.jar",
+      "releaseType": 1,
+      "fileStatus": 4,
+      "hashes": [],
+      "fileDate": "2024-01-15T10:00:00.000Z",
+      "fileLength": 20000000,
+      "downloadCount": 99999,
+      "downloadUrl": null,
+      "gameVersions": ["Forge", "1.19.2"],
+      "dependencies": []
+    }
+  ],
+  "pagination": {"index": 0, "pageSize": 50, "resultCount": 3, "totalCount": 3}
+}

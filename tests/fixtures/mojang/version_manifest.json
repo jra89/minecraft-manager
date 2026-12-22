@@ -1,0 +1,62 @@
+{
+  "latest": {
+    "release": "26.3",
+    "snapshot": "26.4-snapshot-8"
+  },
+  "versions": [
+    {
+      "id": "26.4-snapshot-8",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/46f6dc6a5cefe084af0ce2ecf7f433c1222d4dd1/26.4-snapshot-8.json",
+      "time": "2026-11-10T14:28:50+00:00",
+      "releaseTime": "2026-11-10T14:20:05+00:00",
+      "sha1": "46f6dc6a5cefe084af0ce2ecf7f433c1222d4dd1",
+      "complianceLevel": 1
+    },
+    {
+      "id": "26.4-snapshot-7",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/985ed4c1dc25e1182dd247efba05201946e0207e/26.4-snapshot-7.json",
+      "time": "2026-11-10T12:53:02+00:00",
+      "releaseTime": "2026-11-03T13:08:56+00:00",
+      "sha1": "985ed4c1dc25e1182dd247efba05201946e0207e",
+      "complianceLevel": 1
+    },
+    {
+      "id": "26.4-snapshot-6",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/8382277a534210730ad48b445c21bc0b6b2cedde/26.4-snapshot-6.json",
+      "time": "2026-11-10T12:53:02+00:00",
+      "releaseTime": "2026-10-27T13:40:29+00:00",
+      "sha1": "8382277a534210730ad48b445c21bc0b6b2cedde",
+      "complianceLevel": 1
+    },
+    {
+      "id": "26.4-snapshot-5",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/377bdaa90a11b00ea4e12dac7c4d142a5c3d0da6/26.4-snapshot-5.json",
+      "time": "2026-11-10T12:53:02+00:00",
+      "releaseTime": "2026-10-20T12:15:06+00:00",
+      "sha1": "377bdaa90a11b00ea4e12dac7c4d142a5c3d0da6",
+      "complianceLevel": 1
+    },
+    {
+      "id": "26.4-snapshot-4",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/4d75bc7330c26eb9c97f49907993bc22dd0578f8/26.4-snapshot-4.json",
+      "time": "2026-11-10T12:53:02+00:00",
+      "releaseTime": "2026-10-13T12:05:46+00:00",
+      "sha1": "4d75bc7330c26eb9c97f49907993bc22dd0578f8",
+      "complianceLevel": 1
+    },
+    {
+      "id": "26.4-snapshot-3",
+      "type": "snapshot",
+      "url": "https://piston-meta.mojang.com/v1/packages/1ef1d8ae6f64c780003f4e4d3862b98e3a031365/26.4-snapshot-3.json",
+      "time": "2026-11-10T12:53:02+00:00",
+      "releaseTime": "2026-10-06T12:54:26+00:00",
+      "sha1": "1ef1d8ae6f64c780003f4e4d3862b98e3a031365",
+      "complianceLevel": 1
+    }
+  ]
+}
