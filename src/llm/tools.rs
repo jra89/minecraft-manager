@@ -54,12 +54,13 @@ use crate::core::mojang::MojangClient;
 use crate::core::restore_point::{self, RestorePoint};
 use crate::core::server_files::{self, ServerStatus};
 use crate::core::server_process::{ServerEvent, ServerManager};
+use crate::core::short_lived;
 use crate::llm::client::Tool;
 use crate::model::installation::{self, Installation, ModEntry, PackEntry};
 use crate::model::settings::Settings;
 use crate::mods::catalog::{
-    loader_label, normalized_title, pick_version, Catalog, CatalogHit, CatalogKind,
-    CatalogVersionFile,
+    loader_label, normalized_title, pick_version, release_version_key, Catalog, CatalogHit,
+    CatalogKind, CatalogVersionFile,
 };
 use crate::mods::compat::{self, Fit, Pick};
 
@@ -211,6 +212,9 @@ pub struct ActionState {
     /// Shows a folder in the platform file manager (`open_installation_folder`;
     /// tests swap in a recorder).
     pub folder_opener: crate::core::file_manager::FolderOpener,
+    /// Installations given a short-lived backup during the current chat
+    /// turn: one copy each per turn, before the first change.
+    pub backed_up: std::collections::HashSet<String>,
 }
 
 impl ActionState {
@@ -240,6 +244,7 @@ impl ActionState {
             server_provision_rx: None,
             backup_events: None,
             folder_opener: crate::core::file_manager::system_folder_opener(),
+            backed_up: std::collections::HashSet::new(),
         }
     }
 
@@ -531,7 +536,7 @@ pub enum AppAction {
     CreateInstallation {
         name: String,
         /// Minecraft version (e.g. "1.21.4"); optional — defaults to the
-        /// latest release.
+        /// newest one all the mods run on (the latest release without mods).
         #[serde(default)]
         mc_version: Option<String>,
         /// Mod loader; by default one that runs all requested mods.
@@ -707,6 +712,58 @@ impl AppAction {
         }
     }
 
+    /// The installation this action edits, with the reason recorded on the
+    /// short-lived backup saved before it runs. Deleting is not listed:
+    /// [`delete_installation`] moves the whole folder into such a backup.
+    fn edit(&self) -> Option<(String, String)> {
+        let (name, what) = match self {
+            Self::AddMod {
+                installation,
+                query,
+                ..
+            } => (installation, format!("added {}", query.trim())),
+            Self::RemoveMod {
+                installation,
+                mod_name,
+            } => (installation, format!("removed {}", mod_name.trim())),
+            Self::UpdateMod {
+                installation,
+                mod_name,
+                ..
+            } => (installation, format!("updated {}", mod_name.trim())),
+            Self::AddResourcePack {
+                installation,
+                query,
+                ..
+            } => (
+                installation,
+                format!("added the resource pack {}", query.trim()),
+            ),
+            Self::AddLoader {
+                installation,
+                loader,
+            } => (
+                installation,
+                format!("added {}", loader.map_or("a mod loader", Loader::label)),
+            ),
+            Self::GoBack { installation, .. } => {
+                (installation, "went back to a restore point".to_string())
+            }
+            Self::SetMinecraftVersion {
+                installation,
+                mc_version,
+            } => (
+                installation,
+                format!("switched to Minecraft {}", mc_version.trim()),
+            ),
+            _ => return None,
+        };
+        Some((
+            name.trim().to_string(),
+            format!("Before the assistant {what}"),
+        ))
+    }
+
     /// Actions with consequences for the user's files: the chat wiring
     /// confirms with the user before executing them.
     pub fn needs_confirmation(&self) -> bool {
@@ -819,7 +876,7 @@ impl AppAction {
                 );
                 properties.insert(
                     "mc_version".into(),
-                    serde_json::json!({"type": "string", "description": "Minecraft version, e.g. \"1.21.4\". Optional — defaults to the latest release."}),
+                    serde_json::json!({"type": "string", "description": "Minecraft version, e.g. \"1.21.4\". Leave it out unless the user asks for one: the newest version all the given mods run on is picked (the latest release without mods)."}),
                 );
                 properties.insert(
                     "loader".into(),
@@ -1241,10 +1298,54 @@ pub fn all_tools() -> Vec<Tool> {
 /// outcome). Long-running processes (Play, StartServer, server-file
 /// provisioning) are spawned in the background — the result is
 /// "started" and their output streams over the channels in `state`.
+///
+/// An action that edits an installation first saves a short-lived backup of
+/// it (see [`back_up_first`]); when that fails, nothing is changed.
 pub async fn execute(
     state: &mut ActionState,
     action: AppAction,
 ) -> Result<ActionResult, ActionError> {
+    let backed_up = match action.edit() {
+        Some((name, reason)) => back_up_first(state, name, reason).await?,
+        None => None,
+    };
+    let mut result = dispatch(state, action).await?;
+    if let Some(name) = backed_up {
+        result.summary.push_str(&format!(
+            " A short-lived backup of '{name}' from before the change is kept for {} days.",
+            short_lived::LIFETIME.as_secs() / 86_400
+        ));
+    }
+    Ok(result)
+}
+
+/// Save a short-lived backup of installation `name` before the turn's first
+/// change to it. Returns the name when a backup was saved. An unknown name is
+/// left to the action to report.
+async fn back_up_first(
+    state: &mut ActionState,
+    name: String,
+    reason: String,
+) -> Result<Option<String>, ActionError> {
+    let exists = installation::validate_name(&name).is_ok()
+        && installation::installation_dir(&state.data_dir, &name).is_dir();
+    if !exists || state.backed_up.contains(&name) {
+        return Ok(None);
+    }
+    let (data_dir, target) = (state.data_dir.clone(), name.clone());
+    tokio::task::spawn_blocking(move || short_lived::save(&data_dir, &target, &reason))
+        .await
+        .map_err(|err| ActionError::Message(format!("the backup stopped unexpectedly: {err}")))?
+        .map_err(|err| {
+            ActionError::Message(format!(
+                "Nothing was changed: a short-lived backup of '{name}' could not be saved first ({err})."
+            ))
+        })?;
+    state.backed_up.insert(name.clone());
+    Ok(Some(name))
+}
+
+async fn dispatch(state: &mut ActionState, action: AppAction) -> Result<ActionResult, ActionError> {
     match action {
         AppAction::CreateInstallation {
             name,
@@ -1634,6 +1735,105 @@ async fn resolve_mods(
     Ok((loader, files.flatten().collect()))
 }
 
+/// How many older Minecraft versions [`resolve_mods_on_newest`] tries.
+const OLDER_VERSION_TRIES: usize = 3;
+
+/// `Err` when the asked-for loader does not exist for `version`.
+fn loader_runs_on(choice: Option<LoaderChoice>, version: &str) -> Result<(), ActionError> {
+    match choice.and_then(LoaderChoice::loader) {
+        Some(loader) if !loader.runs_on(version) => Err(ActionError::InvalidArguments {
+            action: "create_installation".to_string(),
+            reason: format!(
+                "{} is not available for Minecraft {version}",
+                loader.label()
+            ),
+        }),
+        _ => Ok(()),
+    }
+}
+
+/// [`resolve_mods`] on the newest Minecraft version the mods run on: the
+/// `latest` release, else the newest of the versions their catalog entries
+/// list. `Err` says what each mod supports, so the user can choose.
+async fn resolve_mods_on_newest(
+    state: &ActionState,
+    mods: &[ModSpec],
+    latest: &str,
+    choice: Option<LoaderChoice>,
+) -> Result<(String, Option<Loader>, Vec<CatalogVersionFile>), String> {
+    let chosen = choice.and_then(LoaderChoice::loader);
+    let runs = |version: &str| chosen.is_none_or(|loader| loader.runs_on(version));
+    let mut reason = None;
+    if runs(latest) {
+        match resolve_mods(state, mods, latest, choice).await {
+            Ok((loader, files)) => return Ok((latest.to_string(), loader, files)),
+            Err(err) => reason = Some(err),
+        }
+    }
+    let candidates = shared_versions(state, mods, latest, chosen).await;
+    for version in candidates
+        .iter()
+        .filter(|version| runs(version))
+        .take(OLDER_VERSION_TRIES)
+    {
+        if let Ok((loader, files)) = resolve_mods(state, mods, version, choice).await {
+            return Ok((version.clone(), loader, files));
+        }
+    }
+    let reason = reason.unwrap_or_else(|| {
+        format!(
+            "{} is not available for Minecraft {latest}",
+            chosen.map_or("the mod loader", Loader::label)
+        )
+    });
+    Err(format!(
+        "{reason}. No Minecraft version was found that runs all of them together; ask the user \
+         which Minecraft version to use or which mods to leave out"
+    ))
+}
+
+/// The Minecraft releases older than `latest` that every mod's catalog
+/// entry lists, newest first. A mod without a listing does not narrow them.
+async fn shared_versions(
+    state: &ActionState,
+    mods: &[ModSpec],
+    latest: &str,
+    loader: Option<Loader>,
+) -> Vec<String> {
+    let catalog = state.catalog.clone().with_loader(loader.map(Loader::id));
+    let mut shared: Option<Vec<String>> = None;
+    for spec in mods {
+        let query = spec.query.trim();
+        let search = catalog.search(query, Some(latest), CatalogKind::Mod).await;
+        let hit =
+            best_match(&search.hits, query).or_else(|| best_match(&search.other_versions, query));
+        let Some(hit) = hit.filter(|hit| !hit.game_versions.is_empty()) else {
+            continue;
+        };
+        let listed = &hit.game_versions;
+        shared = Some(match shared {
+            None => listed.clone(),
+            Some(versions) => versions
+                .into_iter()
+                .filter(|v| listed.contains(v))
+                .collect(),
+        });
+    }
+    let mut versions: Vec<(Vec<u32>, String)> = shared
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|version| version != latest)
+        .filter_map(|version| Some((release_version_key(&version)?, version)))
+        .collect();
+    versions.sort();
+    versions.dedup();
+    versions
+        .into_iter()
+        .rev()
+        .map(|(_, version)| version)
+        .collect()
+}
+
 /// The best catalog hit for a query: an exact (normalized-title) match
 /// when there is one, otherwise the top hit (the merged list is sorted by
 /// downloads, descending — the most popular match wins).
@@ -1664,41 +1864,42 @@ async fn create_installation(
         });
     }
 
-    // 1. Minecraft version: explicit, or the latest release (cache-first).
-    let version = match mc_version
+    installation::validate_name(&name)?;
+
+    // 1. The Minecraft version and every requested mod, resolved BEFORE
+    //    creating or downloading anything, so a missing mod fails the whole
+    //    action with a complete listing. Without a version: the latest
+    //    release, else the newest one all the mods run on.
+    let failed = |details| ActionError::CreateFailed {
+        name: name.clone(),
+        details,
+    };
+    let explicit = mc_version
         .as_deref()
         .map(str::trim)
         .filter(|v| !v.is_empty())
-    {
-        Some(v) => v.to_string(),
-        None => MojangClient::new(&state.data_dir)
-            .latest_release()
-            .await
-            .map_err(|e| ActionError::LatestVersion(e.to_string()))?,
-    };
-
-    // 2. Resolve every requested mod BEFORE creating or downloading
-    //    anything, so a missing mod fails the whole action with a complete
-    //    listing.
-    installation::validate_name(&name)?;
-    if let Some(chosen) = loader.and_then(LoaderChoice::loader) {
-        if !chosen.runs_on(&version) {
-            return Err(ActionError::InvalidArguments {
-                action: "create_installation".to_string(),
-                reason: format!(
-                    "{} is not available for Minecraft {version}",
-                    chosen.label()
-                ),
-            });
+        .map(str::to_string);
+    let (version, loader, resolved) = match explicit {
+        Some(version) => {
+            loader_runs_on(loader, &version)?;
+            let (loader, resolved) = resolve_mods(state, &mods, &version, loader)
+                .await
+                .map_err(failed)?;
+            (version, loader, resolved)
         }
-    }
-    let (loader, resolved) =
-        resolve_mods(state, &mods, &version, loader)
-            .await
-            .map_err(|details| ActionError::CreateFailed {
-                name: name.clone(),
-                details,
-            })?;
+        None => {
+            let latest = MojangClient::new(&state.data_dir)
+                .latest_release()
+                .await
+                .map_err(|e| ActionError::LatestVersion(e.to_string()))?;
+            if mods.is_empty() {
+                loader_runs_on(loader, &latest)?;
+            }
+            resolve_mods_on_newest(state, &mods, &latest, loader)
+                .await
+                .map_err(failed)?
+        }
+    };
 
     // 3. The registry entry (name collisions get a -2, -3, ... suffix).
     let mut created: Installation =
@@ -2931,16 +3132,24 @@ fn delete_installation(state: &mut ActionState, name: String) -> Result<ActionRe
     let installation = installation::load_installation(&state.data_dir, &name)?;
     let mods = installation.mods.len();
     let packs = installation.resourcepacks.len();
-    installation::delete_installation(&state.data_dir, &name)?;
+    // The folder moves into a short-lived backup instead of being erased,
+    // so a deletion the user did not mean can be undone.
+    let backup =
+        short_lived::save_by_moving(&state.data_dir, &name, "Before the assistant deleted it")
+            .map_err(|err| ActionError::Message(format!("'{name}' was not deleted: {err}")))?;
     if state.selected_installation.as_deref() == Some(name.as_str()) {
         state.selected_installation = None;
         persist_selection(&state.data_dir, None);
     }
     Ok(ActionResult {
-        summary: format!("Deleted installation '{name}' ({mods} mods, {packs} resource packs)."),
+        summary: format!(
+            "Deleted installation '{name}' ({mods} mods, {packs} resource packs). It is kept as a short-lived backup for {} days and can be restored from Settings > Backups.",
+            short_lived::LIFETIME.as_secs() / 86_400
+        ),
         data: Some(serde_json::json!({
             "mods": mods,
             "resourcepacks": packs,
+            "shortLivedBackup": backup.id,
         })),
     })
 }
@@ -3886,7 +4095,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.summary, "Removed Sodium 0.5.9 from 'Test'.");
+        assert_eq!(result.summary, "Removed Sodium 0.5.9 from 'Test'. A short-lived backup of 'Test' from before the change is kept for 7 days.");
 
         let base = installation::installation_dir(&data_dir, "Test");
         let inst = installation::load_installation(&data_dir, "Test").unwrap();
@@ -4030,7 +4239,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result.summary,
-            "Deleted installation 'Srv' (0 mods, 0 resource packs)."
+            "Deleted installation 'Srv' (0 mods, 0 resource packs). It is kept as a short-lived backup for 7 days and can be restored from Settings > Backups."
         );
         assert!(!installation::installation_dir(&data_dir, "Srv").exists());
         cleanup(&data_dir);
@@ -4106,6 +4315,105 @@ mod tests {
         assert_eq!(result.summary, "Created installation 'T' (1.99.0).");
         let inst = installation::load_installation(&data_dir, "T").unwrap();
         assert_eq!(inst.mc_version, "1.99.0");
+        cleanup(&data_dir);
+    }
+
+    fn create_without_version(name: &str, mods: &[&str]) -> AppAction {
+        AppAction::CreateInstallation {
+            name: name.into(),
+            mc_version: None,
+            loader: None,
+            server_enabled: false,
+            mods: mods
+                .iter()
+                .map(|query| ModSpec {
+                    query: query.to_string(),
+                    version: None,
+                })
+                .collect(),
+        }
+    }
+
+    /// A catalog with Colonies (Minecraft 1.21.1 and 1.20.1) and Shiny
+    /// (1.21.4), whose entries list those versions like the real ones.
+    fn version_catalog() -> (Catalog, Arc<FakeFetcher>) {
+        let mut colonies = fake_hit("Colonies", "colonies");
+        colonies.game_versions = vec!["1.20.1".into(), "1.21.1".into()];
+        let mut shiny = fake_hit("Shiny", "shiny");
+        shiny.game_versions = vec!["1.21.4".into()];
+        let catalog = Catalog::new(vec![Arc::new(FakeSource {
+            hits: vec![colonies, shiny],
+            versions: HashMap::from([
+                (
+                    "colonies".to_string(),
+                    vec![
+                        fake_file("Colonies", "colonies", "1.1", &["1.21.1"]),
+                        fake_file("Colonies", "colonies", "1.0", &["1.20.1"]),
+                    ],
+                ),
+                (
+                    "shiny".to_string(),
+                    vec![fake_file("Shiny", "shiny", "2.0", &["1.21.4"])],
+                ),
+            ]),
+        }) as Arc<dyn CatalogSource>]);
+        let fetcher = FakeFetcher::new(vec![
+            ("http://fake.test/colonies-1.1.jar", b"colonies".to_vec()),
+            ("http://fake.test/shiny-2.0.jar", b"shiny".to_vec()),
+        ]);
+        (catalog, Arc::new(fetcher))
+    }
+
+    /// Without mc_version, a mod that does not run on the latest release
+    /// gets the newest version it runs on (it once failed instead).
+    #[tokio::test]
+    async fn create_installation_picks_the_version_the_mods_run_on() {
+        let data_dir = temp_data_dir();
+        seed_latest_release(&data_dir, "1.21.4");
+        let (catalog, fetcher) = version_catalog();
+        let mut state = test_state(data_dir.clone(), catalog, fetcher);
+
+        let result = execute(&mut state, create_without_version("Old", &["Colonies"]))
+            .await
+            .unwrap();
+        assert!(result.summary.contains("(1.21.1"), "{}", result.summary);
+        let inst = installation::load_installation(&data_dir, "Old").unwrap();
+        assert_eq!(inst.mc_version, "1.21.1");
+        assert_eq!(inst.mods[0].version_number, "1.1");
+
+        // A mod for the latest release keeps it.
+        execute(&mut state, create_without_version("New", &["Shiny"]))
+            .await
+            .unwrap();
+        let inst = installation::load_installation(&data_dir, "New").unwrap();
+        assert_eq!(inst.mc_version, "1.21.4");
+        cleanup(&data_dir);
+    }
+
+    /// Mods without a common Minecraft version fail with what they
+    /// support, so the model can ask the user to choose.
+    #[tokio::test]
+    async fn create_installation_explains_mods_without_a_common_version() {
+        let data_dir = temp_data_dir();
+        seed_latest_release(&data_dir, "1.21.4");
+        let (catalog, fetcher) = version_catalog();
+        let mut state = test_state(data_dir.clone(), catalog, fetcher.clone());
+
+        let err = execute(
+            &mut state,
+            create_without_version("T", &["Colonies", "Shiny"]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Colonies"), "{err}");
+        assert!(
+            err.contains("No Minecraft version was found that runs all of them together"),
+            "{err}"
+        );
+        assert!(err.contains("ask the user"), "{err}");
+        assert!(installation::load_installation(&data_dir, "T").is_err());
+        assert!(fetcher.calls.lock().unwrap().is_empty());
         cleanup(&data_dir);
     }
 
@@ -4322,7 +4630,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result.summary,
-            "Updated in 'Test': Sodium 0.5.8 to 0.5.9. If something stops working, go back to the restore point \"Before updating Sodium\"."
+            "Updated in 'Test': Sodium 0.5.8 to 0.5.9. If something stops working, go back to the restore point \"Before updating Sodium\". A short-lived backup of 'Test' from before the change is kept for 7 days."
         );
 
         let base = installation::installation_dir(&data_dir, "Test");
@@ -4385,7 +4693,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.summary, "Sodium is already at 0.5.9 in 'Test'.");
+        assert_eq!(result.summary, "Sodium is already at 0.5.9 in 'Test'. A short-lived backup of 'Test' from before the change is kept for 7 days.");
         assert_eq!(
             fetcher.calls().len(),
             calls_before,
@@ -4587,7 +4895,7 @@ mod tests {
         assert_eq!(
             result.summary,
             "Added Colony 1.0 to 'Test'. Also added the mods it needs: Lib 1.0, Core 1.0. \
-             Required mods that could not be found: ghost. The game may not start without them."
+             Required mods that could not be found: ghost. The game may not start without them. A short-lived backup of 'Test' from before the change is kept for 7 days."
         );
         assert_eq!(
             result.data.unwrap()["requiredMods"][0]["projectName"],
@@ -4875,7 +5183,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(result.summary, "Added Lithium 0.12.2 to 'Test'.");
+        assert_eq!(result.summary, "Added Lithium 0.12.2 to 'Test'. A short-lived backup of 'Test' from before the change is kept for 7 days.");
         let inst = installation::load_installation(&data_dir, "Test").unwrap();
         assert_eq!(inst.mods.len(), 2);
 
@@ -4958,7 +5266,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result.summary,
-            "Added resource pack 'Fafula' to 'Test' (enabled at launch)."
+            "Added resource pack 'Fafula' to 'Test' (enabled at launch). A short-lived backup of 'Test' from before the change is kept for 7 days."
         );
         let base = installation::installation_dir(&data_dir, "Test");
         let inst = installation::load_installation(&data_dir, "Test").unwrap();
@@ -5309,6 +5617,118 @@ mod tests {
         cleanup(&data_dir);
     }
 
+    /// "Test" with Sodium, created through the dispatcher.
+    async fn state_with_sodium() -> (PathBuf, ActionState) {
+        let data_dir = temp_data_dir();
+        let (catalog, files) = test_catalog();
+        let mut state = test_state(data_dir.clone(), catalog, Arc::new(FakeFetcher::new(files)));
+        let sodium = ModSpec {
+            query: "Sodium".into(),
+            version: None,
+        };
+        execute(&mut state, create_action("Test", vec![sodium]))
+            .await
+            .unwrap();
+        (data_dir, state)
+    }
+
+    fn remove_sodium() -> AppAction {
+        AppAction::RemoveMod {
+            installation: "Test".into(),
+            mod_name: "Sodium".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_edit_saves_one_short_lived_backup_per_turn_first() {
+        let (data_dir, mut state) = state_with_sodium().await;
+        assert!(
+            short_lived::list_all(&data_dir).is_empty(),
+            "creating needs no backup"
+        );
+        let mods_dir = installation::installation_dir(&data_dir, "Test").join("mods");
+        let jar = std::fs::read_dir(&mods_dir)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name();
+
+        let result = execute(&mut state, remove_sodium()).await.unwrap();
+        assert!(
+            result.summary.contains("short-lived backup of 'Test'"),
+            "{}",
+            result.summary
+        );
+        let backups = short_lived::list_all(&data_dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].reason, "Before the assistant removed Sodium");
+        assert!(
+            backups[0].dir.join("files/mods").join(&jar).is_file(),
+            "the backup holds the state before the change"
+        );
+
+        // A second change in the same turn reuses that backup.
+        let add = AppAction::AddMod {
+            installation: "Test".into(),
+            query: "Sodium".into(),
+            version: None,
+        };
+        execute(&mut state, add.clone()).await.unwrap();
+        assert_eq!(short_lived::list_all(&data_dir).len(), 1);
+
+        // The next turn starts over.
+        state.backed_up.clear();
+        execute(&mut state, remove_sodium()).await.unwrap();
+        assert_eq!(short_lived::list_all(&data_dir).len(), 2);
+
+        // Reading and creating never back up.
+        execute(&mut state, AppAction::ListInstallations)
+            .await
+            .unwrap();
+        assert_eq!(short_lived::list_all(&data_dir).len(), 2);
+        cleanup(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn no_change_is_made_when_the_backup_fails() {
+        let (data_dir, mut state) = state_with_sodium().await;
+        let lock = restore_point::InstallationLock::acquire(&data_dir, "Test").unwrap();
+        let err = execute(&mut state, remove_sodium()).await.unwrap_err();
+        assert!(err.to_string().starts_with("Nothing was changed"), "{err}");
+        drop(lock);
+        let inst = installation::load_installation(&data_dir, "Test").unwrap();
+        assert_eq!(inst.mods.len(), 1, "Sodium is still installed");
+        assert!(short_lived::list_all(&data_dir).is_empty());
+        cleanup(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_deleted_installation_can_be_restored() {
+        let (data_dir, mut state) = state_with_sodium().await;
+        let result = execute(
+            &mut state,
+            AppAction::DeleteInstallation {
+                name: "Test".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let id = result.data.unwrap()["shortLivedBackup"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(!installation::installation_dir(&data_dir, "Test").exists());
+        let backups = short_lived::list_all(&data_dir);
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].reason, "Before the assistant deleted it");
+
+        short_lived::restore(&data_dir, "Test", &id).unwrap();
+        let inst = installation::load_installation(&data_dir, "Test").unwrap();
+        assert_eq!(inst.mods.len(), 1, "it comes back with its mod");
+        cleanup(&data_dir);
+    }
+
     #[tokio::test]
     async fn delete_installation_removes_everything() {
         let data_dir = temp_data_dir();
@@ -5344,7 +5764,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             result.summary,
-            "Deleted installation 'Test' (2 mods, 0 resource packs)."
+            "Deleted installation 'Test' (2 mods, 0 resource packs). It is kept as a short-lived backup for 7 days and can be restored from Settings > Backups."
         );
         assert!(!installation::installation_dir(&data_dir, "Test").exists());
         assert!(

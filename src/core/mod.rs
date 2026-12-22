@@ -1,11 +1,14 @@
 //! Core functionality: clients for external services and local runtimes.
 //!
+//! - [`app_update`]: updates MC Manager itself from its GitHub releases.
+//! - [`archive`]: unpacks downloaded zip and tar.gz archives safely.
 //! - [`backup`]: installation configuration backups (manifest + config
 //!   files, never the re-downloadable jars) — manual and throttled
 //!   automatic backups, `backup.json` manifests, retention and listing.
 //! - [`client_install`]: idempotent client file installer (jar, libraries,
 //!   natives, assets).
 //! - [`disk_space`]: refuses writes that would fill the disk.
+//! - [`download`]: large, resumable downloads verified by SHA-256.
 //! - [`file_manager`]: show a folder in Explorer / Finder / xdg-open.
 //! - [`import`]: scan an existing Minecraft folder (launcher instance,
 //!   `.minecraft` or server) and import it as a new installation.
@@ -20,13 +23,18 @@
 //! - [`maven`]: readers for Maven version lists and poms.
 //! - [`restore_point`]: copies of an installation's mods, settings and worlds
 //!   to go back to when a change breaks it.
+//! - [`short_lived`]: whole-installation copies saved before the chat
+//!   assistant changes something, deleted after a week.
 //! - [`server_files`]: dedicated server jar download + provisioning.
 //! - [`server_process`]: dedicated server process manager (start, console,
 //!   stop).
 
+pub mod app_update;
+pub mod archive;
 pub mod backup;
 pub mod client_install;
 pub mod disk_space;
+pub mod download;
 pub mod file_manager;
 pub mod import;
 pub mod java;
@@ -39,3 +47,4 @@ pub mod mojang;
 pub mod restore_point;
 pub mod server_files;
 pub mod server_process;
+pub mod short_lived;

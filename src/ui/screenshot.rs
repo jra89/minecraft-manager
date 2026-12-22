@@ -285,6 +285,25 @@ mod tests {
             ));
         });
         shoot(&mut s, "07_settings", &|s| s.active_tab = Tab::Settings);
+        shoot(&mut s, "07a_chat_offer", &|s| {
+            s.chat.clear();
+            s.active_tab = Tab::Chat;
+            let url = s.settings.llm.base_url.clone();
+            s.assistant.assume_checked(&url, false);
+        });
+        shoot(&mut s, "07b_chat_downloading", &|s| {
+            s.assistant.assume_downloading(1_900_000_000, 5_006_637_708);
+        });
+        mc_manager::core::short_lived::save(
+            &dir,
+            "Survival World",
+            "Before the assistant removed Sodium",
+        )
+        .unwrap();
+        shoot(&mut s, "07c_settings_short_lived", &|s| {
+            s.active_tab = Tab::Settings;
+            s.refresh_backups();
+        });
         shoot(&mut s, "08_wizard", &|s| {
             s.active_tab = Tab::Installations;
             s.wizard = Some(crate::ui::wizard::WizardState::new());
@@ -377,6 +396,10 @@ mod tests {
             s.low_disk.checked = Some(std::time::Instant::now());
         });
         s.low_disk = Default::default();
+        shoot(&mut s, "09g_app_update", &|s| {
+            crate::ui::app_update::tests::offer(s);
+        });
+        s.app_update = Default::default();
         shoot(&mut s, "10_toasts", &|s| {
             s.changes.confirm = None;
             s.show_success("Installed Sodium 0.6.0 into Friends Server");

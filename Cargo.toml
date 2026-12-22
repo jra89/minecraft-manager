@@ -1,8 +1,9 @@
 [package]
 name = "mc-manager"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 description = "Minecraft server and mod manager with a Minecraft-themed UI"
+repository = "https://github.com/jra89/minecraft-manager"
 autotests = true
 
 # Enables the icon generator: `cargo run --features icon-gen --bin make_icon`

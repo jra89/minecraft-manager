@@ -447,14 +447,15 @@ fn copy_items(
     Ok(())
 }
 
-fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
+/// Copy a folder tree. Links are refused: following one could copy
+/// unrelated files or never end.
+pub(super) fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let kind = entry.file_type()?;
         let target = to.join(entry.file_name());
         if kind.is_symlink() {
-            // Following it could copy unrelated files or never end.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("{} is a link", entry.path().display()),

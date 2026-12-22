@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
 
+use super::archive::{self, ArchiveError, ArchiveKind};
 use super::disk_space;
 use crate::core::mojang::JavaVersion;
 
@@ -73,14 +74,8 @@ pub enum JavaError {
         #[source]
         source: std::io::Error,
     },
-    #[error("failed to read zip archive {path}: {source}")]
-    Zip {
-        path: PathBuf,
-        #[source]
-        source: zip::result::ZipError,
-    },
-    #[error("archive entry '{entry}' escapes the extraction target")]
-    ArchiveEscape { entry: String },
+    #[error(transparent)]
+    Archive(#[from] ArchiveError),
     #[error("no usable java binary found in the extracted runtime {path}")]
     NoBinary { path: PathBuf },
     #[error("SHA-256 mismatch for {url}: expected {expected}, got {actual}")]
@@ -298,22 +293,6 @@ fn adoptium_target() -> (&'static str, &'static str) {
     }
 }
 
-/// The archive format of a Temurin download.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ArchiveKind {
-    Zip,
-    TarGz,
-}
-
-impl ArchiveKind {
-    fn extension(self) -> &'static str {
-        match self {
-            ArchiveKind::Zip => "zip",
-            ArchiveKind::TarGz => "tar.gz",
-        }
-    }
-}
-
 /// The format Adoptium ships by default for a platform: zip on Windows,
 /// tar.gz elsewhere.
 fn default_archive_kind(os: &str) -> ArchiveKind {
@@ -458,111 +437,6 @@ pub fn java_binary(runtime_dir: &Path) -> Option<PathBuf> {
         }
     }
     None
-}
-
-/// Extract a zip archive, refusing entries that escape `target` (zip slip).
-fn extract_zip(zip_path: &Path, target: &Path) -> Result<()> {
-    let file = fs::File::open(zip_path).map_err(|source| JavaError::Io {
-        path: zip_path.to_path_buf(),
-        source,
-    })?;
-    let mut archive = zip::ZipArchive::new(file).map_err(|source| JavaError::Zip {
-        path: zip_path.to_path_buf(),
-        source,
-    })?;
-    for i in 0..archive.len() {
-        let mut entry = archive.by_index(i).map_err(|source| JavaError::Zip {
-            path: zip_path.to_path_buf(),
-            source,
-        })?;
-        let Some(name) = entry.enclosed_name() else {
-            return Err(JavaError::ArchiveEscape {
-                entry: entry.name().to_string(),
-            });
-        };
-        let out_path = target.join(name);
-        if entry.is_dir() {
-            fs::create_dir_all(&out_path).map_err(|source| JavaError::Io {
-                path: out_path.clone(),
-                source,
-            })?;
-        } else {
-            if let Some(parent) = out_path.parent() {
-                fs::create_dir_all(parent).map_err(|source| JavaError::Io {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
-            let mut out_file = fs::File::create(&out_path).map_err(|source| JavaError::Io {
-                path: out_path.clone(),
-                source,
-            })?;
-            std::io::copy(&mut entry, &mut out_file).map_err(|source| JavaError::Io {
-                path: out_path.clone(),
-                source,
-            })?;
-            #[cfg(unix)]
-            if let Some(mode) = entry.unix_mode() {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o7777));
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Extract a tar.gz archive, refusing entries that escape `target`.
-/// (tar 0.4 reports all failures as `std::io::Error`.)
-fn extract_tar_gz(archive_path: &Path, target: &Path) -> Result<()> {
-    let file = fs::File::open(archive_path).map_err(|source| JavaError::Io {
-        path: archive_path.to_path_buf(),
-        source,
-    })?;
-    let gz = flate2::read::GzDecoder::new(file);
-    let mut archive = tar::Archive::new(gz);
-    for entry in archive.entries().map_err(|source| JavaError::Io {
-        path: archive_path.to_path_buf(),
-        source,
-    })? {
-        let mut entry = entry.map_err(|source| JavaError::Io {
-            path: archive_path.to_path_buf(),
-            source,
-        })?;
-        let name = entry.path().map_err(|source| JavaError::Io {
-            path: archive_path.to_path_buf(),
-            source,
-        })?;
-        if name.is_absolute()
-            || name
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
-            return Err(JavaError::ArchiveEscape {
-                entry: name.display().to_string(),
-            });
-        }
-        let out_path = target.join(name);
-        if let Some(parent) = out_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| JavaError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        // `unpack` handles files, directories, symlinks and permissions.
-        entry.unpack(&out_path).map_err(|source| JavaError::Io {
-            path: archive_path.to_path_buf(),
-            source,
-        })?;
-    }
-    Ok(())
-}
-
-/// Extract an archive of the given kind into `target`.
-fn extract_archive(archive_path: &Path, target: &Path, kind: ArchiveKind) -> Result<()> {
-    match kind {
-        ArchiveKind::Zip => extract_zip(archive_path, target),
-        ArchiveKind::TarGz => extract_tar_gz(archive_path, target),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -797,7 +671,7 @@ fn unix_now() -> u64 {
 
 /// Rename with a few retries: on Windows, antivirus scanners briefly hold
 /// freshly extracted files open, which makes a directory rename fail.
-fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
     let mut attempt = 0;
     loop {
         match fs::rename(from, to) {
@@ -1140,13 +1014,9 @@ impl JavaManager {
                 status: status.as_u16(),
             });
         }
-        let kind = if package.name.ends_with(".zip") {
-            ArchiveKind::Zip
-        } else if package.name.ends_with(".tar.gz") || package.name.ends_with(".tgz") {
-            ArchiveKind::TarGz
-        } else {
+        let kind = ArchiveKind::from_name(&package.name).unwrap_or_else(|| {
             detect_archive_kind(response.url(), default_archive_kind(adoptium_target().0))
-        };
+        });
         let total = if package.size > 0 {
             package.size
         } else {
@@ -1194,7 +1064,7 @@ impl JavaManager {
         let archive_for_task = archive_path.clone();
         let extract_for_task = extract_dir.clone();
         tokio::task::spawn_blocking(move || {
-            extract_archive(&archive_for_task, &extract_for_task, kind)
+            archive::extract(&archive_for_task, &extract_for_task, kind)
         })
         .await
         .map_err(JavaError::Spawn)??;

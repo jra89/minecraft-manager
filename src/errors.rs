@@ -56,10 +56,21 @@ pub fn friendly_error(raw: &str) -> FriendlyError {
         return friendly("Not enough disk space", false);
     }
 
+    // The built-in assistant names itself; its own wording beats the
+    // generic rules (its start log can mention anything).
+    if lower.contains("the built-in assistant") {
+        return built_in_assistant(&lower);
+    }
+
     // 1) Timeouts (a reqwest read timeout is also an "error sending
     //    request", so this must come before the transport rule).
     if lower.contains("timed out") || lower.contains("timeout") {
         return friendly("Timed out — try again", true);
+    }
+
+    // Rate limits, before the status codes: GitHub reports them as a 403.
+    if lower.contains("rate limit") {
+        return friendly("Too many requests — try again later", true);
     }
 
     // 2) Authentication (401/403 as standalone status-code tokens, plus
@@ -134,6 +145,27 @@ pub fn friendly_error(raw: &str) -> FriendlyError {
 
     // 7) Anything else.
     friendly("Something went wrong", false)
+}
+
+fn built_in_assistant(lower: &str) -> FriendlyError {
+    if lower.contains("not downloaded") {
+        friendly("The built-in assistant is not downloaded yet", false)
+    } else if lower.contains("not available") {
+        friendly(
+            "The built-in assistant does not run on this computer",
+            false,
+        )
+    } else if lower.contains("did not get ready") {
+        friendly(
+            "The built-in assistant took too long to start — try again",
+            true,
+        )
+    } else {
+        friendly(
+            "The built-in assistant could not start — see the details",
+            true,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -291,6 +323,31 @@ mod tests {
             assert_eq!(e.message, "Something went wrong", "{raw}");
             assert!(!e.retryable, "{raw}");
         }
+    }
+
+    #[test]
+    fn built_in_assistant_errors_get_their_own_wording() {
+        let message = |raw: &str| friendly_error(raw).message;
+        assert_eq!(
+            message("the built-in assistant is not downloaded yet"),
+            "The built-in assistant is not downloaded yet"
+        );
+        assert_eq!(
+            message("the built-in assistant stopped while starting: vk error 404 not found"),
+            "The built-in assistant could not start — see the details"
+        );
+        assert_eq!(
+            message("the built-in assistant did not get ready within 180 seconds"),
+            "The built-in assistant took too long to start — try again"
+        );
+        assert_eq!(
+            message("the built-in assistant is not available for this computer"),
+            "The built-in assistant does not run on this computer"
+        );
+        assert_eq!(
+            message("the built-in assistant stopped while starting: No space left on device"),
+            "Not enough disk space"
+        );
     }
 
     #[test]

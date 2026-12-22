@@ -114,3 +114,38 @@ async fn an_update_brings_the_needed_mods_along_and_can_be_undone() {
     assert_eq!(mods(), before);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Without a Minecraft version, the installation gets one MineColonies
+/// runs on instead of the latest release.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "downloads MineColonies from LDTTeam's server"]
+async fn minecolonies_picks_a_minecraft_version_it_runs_on() {
+    let dir = std::env::temp_dir().join(format!(
+        "mc-manager-ldtteam-live-version-{}",
+        std::process::id()
+    ));
+    let server = Arc::new(tokio::sync::Mutex::new(ServerManager::new(&dir)));
+    let runtime = tokio::runtime::Handle::current();
+    let mut state = ActionState::new(dir.clone(), Settings::default(), runtime, server);
+    let create = AppAction::CreateInstallation {
+        name: "MineColonies Pack".to_string(),
+        mc_version: None,
+        loader: None,
+        server_enabled: false,
+        mods: vec![ModSpec {
+            query: "MineColonies".to_string(),
+            version: None,
+        }],
+    };
+    let result = execute(&mut state, create).await.unwrap();
+    println!("{}", result.summary);
+    let installed = installation::load_installation(&dir, "MineColonies Pack").unwrap();
+    let colonies = installed
+        .mods
+        .iter()
+        .find(|m| m.project_name == "MineColonies")
+        .expect("MineColonies is installed");
+    println!("Minecraft {}, {}", installed.mc_version, colonies.file);
+    assert!(installed.mods.len() > 1, "its required mods come along");
+    let _ = std::fs::remove_dir_all(&dir);
+}

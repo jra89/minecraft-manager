@@ -12,17 +12,19 @@
 //! [`chat`], the action registry + dispatcher ([`tools`]) that let the
 //! model drive the app (every operation as a typed [`AppAction`] with a
 //! JSON schema, executed through the same core services the UI uses),
-//! and the test-only mock LLM server ([`mock`]).
+//! the built-in assistant that downloads and runs a small local model
+//! ([`local`]), and the test-only mock LLM server ([`mock`]).
 
 pub mod chat;
 pub mod client;
+pub mod local;
 pub mod mock;
 pub mod tools;
 
 pub use chat::{
-    confirm_summary, extract_json_action, run_turn, strip_json_action_blocks, system_prompt,
-    transcript_to_messages, ActionSummary, ChatConfirm, ChatEvent, ChatMsg, ChatRole,
-    MAX_TOOL_ROUNDS,
+    confirm_summary, extract_json_action, run_chat_turn, run_turn, strip_json_action_blocks,
+    system_prompt, transcript_to_messages, ActionSummary, ChatBackend, ChatConfirm, ChatEvent,
+    ChatMsg, ChatRole, MAX_TOOL_ROUNDS,
 };
 pub use client::{
     ChatResult, FunctionCall, LlmClient, LlmError, Message, Role, Tool, ToolCall, Usage,

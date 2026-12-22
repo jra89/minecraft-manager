@@ -223,6 +223,11 @@ impl InstallationChanges {
         Some(running.what)
     }
 
+    /// Whether any installation is being changed.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     /// List the restore points again when they are next shown.
     pub fn forget_points(&mut self) {
         self.points = None;

@@ -33,16 +33,19 @@
 //! thread drains them every frame, so it is unit-testable with the mock
 //! LLM server ([`crate::llm::mock`]).
 
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 
 use serde::{Deserialize, Serialize};
 
 use crate::core::disk_space;
 use crate::core::import::format_bytes;
 use crate::core::loader::Loader;
+use crate::core::short_lived;
 use crate::llm::client::{LlmClient, Message, Tool};
+use crate::llm::local::{self, LocalLlm, LocalLlmError};
 use crate::llm::tools::{execute, pick_restore_point, ActionState, AppAction};
 use crate::model::installation;
+use crate::model::settings::{LlmProvider, Settings};
 use crate::mods::catalog::loader_label;
 
 // ---------------------------------------------------------------------------
@@ -294,11 +297,28 @@ pub fn system_prompt(state: &ActionState) -> String {
     }
     out.push_str(&low_space_note(disk_space::free(&state.data_dir)));
     let llm = &state.settings.llm;
+    let llm_line = match llm.provider {
+        LlmProvider::BuiltIn => format!(
+            "LLM: the built-in assistant ({}), running on this computer.",
+            local::MODEL_LABEL
+        ),
+        LlmProvider::Server => format!(
+            "LLM settings: base URL {}, model {}, API key {}.",
+            llm.base_url,
+            llm.model,
+            if llm.api_key.is_some() {
+                "set"
+            } else {
+                "not set"
+            },
+        ),
+    };
     out.push_str(&format!(
-        "LLM settings: base URL {}, model {}, API key {}.\n\n\
+        "{llm_line}\n\n\
          Rules:\n\
          - Use the provided tools to act in the app. Never claim something changed without calling a tool.\n\
          - After acting, report the result in one short sentence.\n\
+         - Before you change or delete an installation, the app saves a short-lived backup of it, kept for a week; the user can restore it from Settings > Backups.\n\
          - Ask the user in plain text before risky actions. The app shows a confirmation prompt for delete_installation, add_loader, update_mod and go_back, so call those tools only when the user has already agreed. Never update mods on your own.\n\
          - If you cannot use the tools, you may instead reply with a single fenced JSON block:\n\
            ```json\n\
@@ -306,28 +326,30 @@ pub fn system_prompt(state: &ActionState) -> String {
            ```\n\
            where <action name> is one of the tool names and args uses the same parameter fields. At most one such block per reply.\n\
          - Mods only run with a mod loader (NeoForge, Forge or Fabric), and only with the one they are made for. create_installation picks it. If the user wants mods in an installation without one, offer add_loader.\n\
+         - When an action fails because something must be chosen (a Minecraft version, a mod loader, which mods to keep), explain the options in a sentence and ask the user which they want. If the user asked you to choose, pick the option that keeps the most of what they asked for and try again.\n\
          - Keep replies short and in plain text.\n",
-        llm.base_url,
-        llm.model,
-        if llm.api_key.is_some() { "set" } else { "not set" },
     ));
     out
 }
 
 /// The one-line summary of a risky action shown in the
-/// confirmation prompt (e.g. `permanently delete installation 'Hub'
-/// (3 mods, 1 resource packs)`).
+/// confirmation prompt (e.g. `delete installation 'Hub' (3 mods, 1
+/// resource packs); it is kept as a short-lived backup for 7 days`).
 pub fn confirm_summary(action: &AppAction, state: &ActionState) -> String {
     match action {
         AppAction::DeleteInstallation { name } => {
+            let kept = format!(
+                "it is kept as a short-lived backup for {} days",
+                short_lived::LIFETIME.as_secs() / 86_400
+            );
             match installation::load_installation(&state.data_dir, name) {
                 Ok(inst) => format!(
-                    "permanently delete installation '{}' ({} mods, {} resource packs)",
+                    "delete installation '{}' ({} mods, {} resource packs); {kept}",
                     inst.name,
                     inst.mods.len(),
                     inst.resourcepacks.len(),
                 ),
-                Err(_) => format!("permanently delete installation '{name}'"),
+                Err(_) => format!("delete installation '{name}'; {kept}"),
             }
         }
         AppAction::AddLoader {
@@ -541,6 +563,62 @@ impl std::fmt::Debug for ChatEvent {
     }
 }
 
+/// End a turn whose LLM could not answer: an error bubble, the error for
+/// the UI's toast, and the state handed back.
+fn fail_turn(events: &mpsc::Sender<ChatEvent>, action_state: ActionState, error: String) {
+    let _ = events.send(ChatEvent::Message(ChatMsg::error(error.clone())));
+    let _ = events.send(ChatEvent::ClientError(error));
+    let _ = events.send(ChatEvent::Finished(Box::new(action_state)));
+}
+
+/// Where a chat turn's answers come from.
+pub enum ChatBackend {
+    /// The LLM server configured in the settings.
+    Server(LlmClient),
+    /// The built-in assistant, started when the turn needs it.
+    BuiltIn(Arc<LocalLlm>),
+}
+
+impl ChatBackend {
+    /// The backend the settings pick.
+    pub fn from_settings(settings: &Settings, local: &Arc<LocalLlm>) -> Self {
+        match settings.llm.provider {
+            LlmProvider::Server => Self::Server(LlmClient::from_settings(settings)),
+            LlmProvider::BuiltIn => Self::BuiltIn(Arc::clone(local)),
+        }
+    }
+
+    async fn client(self) -> Result<LlmClient, LocalLlmError> {
+        match self {
+            Self::Server(client) => Ok(client),
+            Self::BuiltIn(local) => {
+                let connection = local.ensure_running().await?;
+                Ok(LlmClient::new(
+                    connection.base_url,
+                    Some(connection.api_key),
+                    local::MODEL_NAME,
+                ))
+            }
+        }
+    }
+}
+
+/// [`run_turn`] with the backend's client, starting the built-in assistant
+/// first when it answers the chat.
+pub async fn run_chat_turn(
+    backend: ChatBackend,
+    action_state: ActionState,
+    history: Vec<ChatMsg>,
+    user_text: String,
+    events: mpsc::Sender<ChatEvent>,
+    confirm_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
+) {
+    match backend.client().await {
+        Ok(client) => run_turn(client, action_state, history, user_text, events, confirm_rx).await,
+        Err(err) => fail_turn(&events, action_state, err.to_string()),
+    }
+}
+
 /// Run one full chat turn: the tool loop with the JSON fallback and the
 /// confirmation gate for risky actions.
 ///
@@ -560,6 +638,8 @@ pub async fn run_turn(
     mut confirm_rx: tokio::sync::mpsc::UnboundedReceiver<bool>,
 ) {
     let tools = all_tools_cached();
+    // One short-lived backup per installation per turn.
+    action_state.backed_up.clear();
 
     let recent = if history.len() > HISTORY_MESSAGE_LIMIT {
         &history[history.len() - HISTORY_MESSAGE_LIMIT..]
@@ -574,12 +654,7 @@ pub async fn run_turn(
     for _round in 0..MAX_TOOL_ROUNDS {
         let result = match client.chat(messages.clone(), Some(tools.clone())).await {
             Ok(result) => result,
-            Err(err) => {
-                let _ = events.send(ChatEvent::Message(ChatMsg::error(err.to_string())));
-                let _ = events.send(ChatEvent::ClientError(err.to_string()));
-                let _ = events.send(ChatEvent::Finished(Box::new(action_state)));
-                return;
-            }
+            Err(err) => return fail_turn(&events, action_state, err.to_string()),
         };
 
         let tool_calls = result
@@ -1294,7 +1369,7 @@ mod tests {
         let summary = confirm_summary(&action, &state);
         assert_eq!(
             summary,
-            "permanently delete installation 'Hub' (0 mods, 0 resource packs)"
+            "delete installation 'Hub' (0 mods, 0 resource packs); it is kept as a short-lived backup for 7 days"
         );
 
         // A missing installation still yields a sensible prompt.
@@ -1302,7 +1377,10 @@ mod tests {
             name: "Ghost".to_string(),
         };
         let summary = confirm_summary(&action, &state);
-        assert_eq!(summary, "permanently delete installation 'Ghost'");
+        assert_eq!(
+            summary,
+            "delete installation 'Ghost'; it is kept as a short-lived backup for 7 days"
+        );
 
         // Other actions are never confirmed.
         assert!(!AppAction::ListInstallations.needs_confirmation());
@@ -1771,7 +1849,7 @@ mod tests {
         assert!(
             confirm
                 .summary
-                .contains("permanently delete installation 'Hub'"),
+                .contains("delete installation 'Hub' (0 mods, 0 resource packs); it is kept"),
             "{}",
             confirm.summary
         );

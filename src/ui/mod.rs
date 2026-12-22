@@ -1,5 +1,7 @@
 //! Content panes for each navigation tab.
 
+pub mod app_update;
+pub mod assistant;
 pub mod chat;
 pub mod import;
 pub mod installation_change;

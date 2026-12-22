@@ -1,5 +1,9 @@
 //! Chat tab: talk to the local LLM that can drive the app.
 //!
+//! The LLM is the server set on the Settings tab or the built-in assistant
+//! ([`super::assistant`]), which the tab offers to download when no server
+//! answers.
+//!
 //! The transcript lives in `AppState.chat` (so it survives tab switches)
 //! and is mirrored, append-only, to `data/logs/chat.log` (plain text with
 //! timestamps) — the in-memory transcript is the source of truth.
@@ -58,23 +62,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     }
 
     ui.horizontal(|ui| {
-        let base_url = state.settings.llm.base_url.trim();
-        if base_url.is_empty() {
-            ui.label(
-                RichText::new("No LLM server configured yet — set the URL on the Settings tab.")
-                    .weak()
-                    .size(12.0),
-            );
-        } else {
-            ui.label(
-                RichText::new(format!(
-                    "LLM: {} (model: {})",
-                    base_url, state.settings.llm.model
-                ))
-                .weak()
-                .size(12.0),
-            );
-        }
+        super::assistant::chat_status(state, ui);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             // A turn owns the transcript while it runs (it appends the
             // model's messages), so clearing is refused mid-turn.
@@ -95,6 +83,7 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
         });
     });
     ui.add_space(6.0);
+    super::assistant::chat_offer(state, ui);
 
     // The message list gets the remaining height minus the reserved
     // space for the input row. (This egui build culls widgets outside

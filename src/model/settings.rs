@@ -113,10 +113,25 @@ pub fn is_christmas_season(month: u8, day: u8) -> bool {
     matches!((month, day), (11, 12..=31) | (12, _) | (1, 1))
 }
 
+/// Which LLM answers the chat.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LlmProvider {
+    /// The server at [`LlmSettings::base_url`].
+    #[default]
+    Server,
+    /// The model MC Manager downloads and runs itself
+    /// ([`crate::llm::local`]).
+    BuiltIn,
+}
+
 /// Settings for the local LLM server (OpenAI-compatible / Ollama `/v1`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LlmSettings {
+    /// Which LLM answers the chat; the fields below configure
+    /// [`LlmProvider::Server`].
+    pub provider: LlmProvider,
     /// Base URL of the LLM server, e.g. `http://localhost:11434/v1`.
     pub base_url: String,
     /// Optional API key (`None` = no key, the common local case).
@@ -138,6 +153,7 @@ pub struct BackupSettings {
 impl Default for LlmSettings {
     fn default() -> Self {
         Self {
+            provider: LlmProvider::Server,
             base_url: DEFAULT_LLM_BASE_URL.to_string(),
             api_key: None,
             model: DEFAULT_LLM_MODEL.to_string(),
@@ -361,6 +377,7 @@ mod tests {
         let dir = temp_dir("roundtrip");
         let settings = Settings {
             llm: LlmSettings {
+                provider: LlmProvider::BuiltIn,
                 base_url: "http://192.168.1.20:11434/v1".to_string(),
                 api_key: Some("sk-local-123".to_string()),
                 model: "llama3.1:8b".to_string(),
@@ -499,6 +516,18 @@ mod tests {
         assert!(content.contains("\"curseforge_api_key\": \"k\""));
         assert!(content.contains("\"api_key\": \"a\""));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn llm_provider_defaults_to_the_server_and_round_trips() {
+        let old = Settings::parse(r#"{"llm": {"base_url": "http://x/v1"}}"#).unwrap();
+        assert_eq!(old.llm.provider, LlmProvider::Server);
+        let mut settings = Settings::default();
+        settings.llm.provider = LlmProvider::BuiltIn;
+        let json = serde_json::to_string(&settings).unwrap();
+        assert!(json.contains(r#""provider":"built_in""#), "{json}");
+        assert_eq!(Settings::parse(&json).unwrap(), settings);
+        assert!(Settings::parse(r#"{"llm": {"provider": "cloud"}}"#).is_err());
     }
 
     #[test]

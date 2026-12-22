@@ -12,8 +12,9 @@ use mc_manager::core::launcher::{self, ClientEvent};
 use mc_manager::core::restore_point;
 use mc_manager::core::server_files;
 use mc_manager::core::server_process::{ServerEvent, ServerManager, ServerState};
+use mc_manager::core::short_lived;
 use mc_manager::llm::tools::ActionState;
-use mc_manager::llm::{ChatConfirm, ChatEvent, ChatMsg, LlmClient};
+use mc_manager::llm::{ChatBackend, ChatConfirm, ChatEvent, ChatMsg};
 use mc_manager::model::{Installation, Settings};
 
 use crate::theme;
@@ -154,6 +155,8 @@ pub enum ToastRetry {
     ServerStart { installation: String },
     /// Re-send the stored message to the LLM.
     Chat { message: String },
+    /// Look for a new version of MC Manager again.
+    AppUpdateCheck,
     /// Re-download the mod/pack file(s) that failed to add.
     ModAdd {
         installation: String,
@@ -239,7 +242,7 @@ impl Tab {
             Tab::Library => "Search Modrinth/CurseForge and add mods or resource packs",
             Tab::Server => "Run a dedicated server for the selected installation",
             Tab::Chat => "Ask the local AI assistant to do things for you",
-            Tab::Settings => "AI server, mod sources, Java, backups and logs",
+            Tab::Settings => "Updates, AI server, mod sources, Java, backups and logs",
         }
     }
 }
@@ -294,6 +297,8 @@ pub struct AppState {
     pub changes: crate::ui::installation_change::InstallationChanges,
     /// The warning that the disk is nearly full.
     pub low_disk: crate::ui::low_disk::LowDisk,
+    /// Updates of MC Manager itself.
+    pub app_update: crate::ui::app_update::AppUpdate,
     /// The toast queue (top-right corner, newest at the bottom, at most
     /// [`MAX_STACKED_TOASTS`] stacked) — see [`Self::push_toast_full`].
     pub toasts: Vec<Toast>,
@@ -428,6 +433,13 @@ pub struct AppState {
     /// fetcher) for chat turns. Production stays `None` — the state is
     /// then built from the settings for each turn.
     pub chat_action_override: Option<ActionState>,
+    /// The built-in assistant: its download and its model's server.
+    pub assistant: crate::ui::assistant::Assistant,
+    /// The Settings tab's short-lived backups (newest first), listed with
+    /// the configuration backups.
+    pub short_lived_list: Vec<mc_manager::core::short_lived::ShortLivedBackup>,
+    /// When expired short-lived backups were last deleted.
+    pub short_lived_pruned: Option<Instant>,
 }
 
 impl AppState {
@@ -437,7 +449,9 @@ impl AppState {
         runtime: tokio::runtime::Handle,
     ) -> Self {
         theme::apply(&cc.egui_ctx);
-        Self::from_data_dir(data_dir, runtime)
+        let mut state = Self::from_data_dir(data_dir, runtime);
+        state.start_app_updates();
+        state
     }
 
     /// Create the state without applying the theme (used by tests and by
@@ -474,6 +488,7 @@ impl AppState {
             delete_confirm: None,
             changes: Default::default(),
             low_disk: Default::default(),
+            app_update: Default::default(),
             toasts: Vec::new(),
             holiday_active: false,
             holiday_checked: None,
@@ -525,6 +540,9 @@ impl AppState {
             chat_confirm_tx: None,
             chat_pending_confirm: None,
             chat_action_override: None,
+            assistant: crate::ui::assistant::Assistant::new(&data_dir),
+            short_lived_list: Vec::new(),
+            short_lived_pruned: None,
         };
         state.refresh_installations();
         state
@@ -699,6 +717,7 @@ impl AppState {
                     self.send_chat();
                 }
             }
+            ToastRetry::AppUpdateCheck => self.check_for_app_update(true),
             ToastRetry::ModAdd {
                 installation,
                 kind,
@@ -1394,7 +1413,8 @@ impl AppState {
         }
         self.chat_input.clear();
 
-        if self.settings.llm.base_url.trim().is_empty() {
+        let built_in = self.settings.llm.provider == mc_manager::model::LlmProvider::BuiltIn;
+        if !built_in && self.settings.llm.base_url.trim().is_empty() {
             let err =
                 ChatMsg::error("No LLM server configured — set the base URL on the Settings tab.");
             self.append_chat_log(&err);
@@ -1416,6 +1436,7 @@ impl AppState {
         self.chat.push(user);
         self.chat_last_message = text.clone();
         tracing::info!(
+            built_in,
             url = %self.settings.llm.base_url,
             model = %self.settings.llm.model,
             "chat turn started"
@@ -1429,15 +1450,22 @@ impl AppState {
         self.chat_events = Some(events_rx);
         self.chat_confirm_tx = Some(confirm_tx);
 
-        let client = LlmClient::from_settings(&self.settings);
+        let backend = ChatBackend::from_settings(&self.settings, &self.assistant.llm);
         let action_state = self
             .chat_action_override
             .take()
             .unwrap_or_else(|| self.build_chat_action_state());
 
         self.runtime.spawn(async move {
-            mc_manager::llm::run_turn(client, action_state, history, text, events_tx, confirm_rx)
-                .await;
+            mc_manager::llm::run_chat_turn(
+                backend,
+                action_state,
+                history,
+                text,
+                events_tx,
+                confirm_rx,
+            )
+            .await;
         });
     }
 
@@ -2026,6 +2054,57 @@ impl AppState {
     /// Re-read the stored backups (newest first) for the Settings tab.
     pub fn refresh_backups(&mut self) {
         self.backup_list = mc_manager::core::backup::list_all_backups(&self.data_dir);
+        self.short_lived_list = short_lived::list_all(&self.data_dir);
+    }
+
+    /// Delete expired short-lived backups in the background: at startup and
+    /// then hourly, so they go even when the app stays open for days.
+    fn prune_short_lived_backups(&mut self) {
+        let due = self
+            .short_lived_pruned
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(60 * 60));
+        if !due {
+            return;
+        }
+        self.short_lived_pruned = Some(Instant::now());
+        let data_dir = self.data_dir.clone();
+        self.runtime.spawn_blocking(move || {
+            short_lived::prune_expired(&data_dir, installation::now_secs());
+        });
+    }
+
+    /// Put an installation back the way a short-lived backup saved it.
+    pub fn restore_short_lived(&mut self, name: String, id: String) {
+        if self.chat_waiting {
+            self.show_error("Wait until the assistant has answered");
+            return;
+        }
+        let playing = self
+            .client
+            .as_ref()
+            .is_some_and(|c| c.is_active() && c.installation == name);
+        let serving = self
+            .server_manager
+            .try_lock()
+            .map_or(true, |m| m.running_installation() == Some(name.as_str()));
+        if playing || serving {
+            self.show_error(format!("Close the game and the server of '{name}' first"));
+            return;
+        }
+        match short_lived::restore(&self.data_dir, &name, &id) {
+            Ok(_) => self.show_success(format!("'{name}' is back to its short-lived backup")),
+            Err(err) => self.fail("restore a short-lived backup", err, None),
+        }
+        self.refresh_installations();
+        self.refresh_backups();
+    }
+
+    /// Delete one short-lived backup.
+    pub fn delete_short_lived(&mut self, name: String, id: String) {
+        if let Err(err) = short_lived::delete(&self.data_dir, &name, &id) {
+            self.fail("delete a short-lived backup", err, None);
+        }
+        self.refresh_backups();
     }
 
     /// Drain the finished backup tasks: failures always surface as an
@@ -2354,6 +2433,8 @@ impl AppState {
         if self.chat_waiting {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
+        self.poll_assistant(ctx);
+        self.prune_short_lived_backups();
         // Backup tasks (manual or automatic) report asynchronously too;
         // drain them and keep the frame fresh while one is in flight so
         // the Settings tab's backup list updates on completion.
@@ -2551,6 +2632,7 @@ impl AppState {
         }
 
         self.draw_installation_change(ctx);
+        self.draw_app_update(ctx);
 
         // ---- Mod/pack browser (Browse Mods / Browse Packs) ----------------
         if self.mod_browser.is_some() {

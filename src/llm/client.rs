@@ -136,8 +136,17 @@ pub struct ToolCall {
     /// it; defaults to 0 when absent).
     #[serde(default)]
     pub index: u32,
+    /// Always `"function"`. Servers that check the history (llama.cpp)
+    /// refuse a tool call without it, and some leave it out of their reply.
+    #[serde(rename = "type", default = "function_type")]
+    pub kind: String,
     /// The function to call.
     pub function: FunctionCall,
+}
+
+/// The only tool call type the app offers.
+fn function_type() -> String {
+    "function".to_string()
 }
 
 /// The function part of a tool call.
@@ -420,6 +429,18 @@ impl LlmClient {
         self.timeout
     }
 
+    /// Whether a server answers at the base URL at all (any HTTP reply
+    /// counts, even an error: something is listening). Asks
+    /// `{base_url}/models` and gives up after `timeout`.
+    pub async fn is_reachable(&self, timeout: Duration) -> bool {
+        let url = format!("{}/models", self.base_url);
+        let mut request = self.http.get(&url).timeout(timeout);
+        if let Some(key) = &self.api_key {
+            request = request.bearer_auth(key);
+        }
+        request.send().await.is_ok()
+    }
+
     /// The full URL [`chat`](Self::chat) posts to.
     pub fn chat_url(&self) -> String {
         format!("{}/{CHAT_COMPLETIONS_PATH}", self.base_url)
@@ -573,6 +594,7 @@ fn normalize_tool_calls(raw: Vec<ResponseToolCall>) -> Option<Vec<ToolCall>> {
             .map(|tc| ToolCall {
                 id: tc.id,
                 index: tc.index.unwrap_or(0),
+                kind: function_type(),
                 function: tc.function,
             })
             .collect(),
@@ -714,6 +736,7 @@ mod tests {
             tool_calls: Some(vec![ToolCall {
                 id: "call_9".to_string(),
                 index: 0,
+                kind: function_type(),
                 function: FunctionCall {
                     name: "search_mods".to_string(),
                     arguments: r#"{"query": "sodium"}"#.to_string(),
@@ -725,6 +748,7 @@ mod tests {
         assert_eq!(value["role"], "assistant");
         assert_eq!(value["content"], "");
         assert_eq!(value["tool_calls"][0]["id"], "call_9");
+        assert_eq!(value["tool_calls"][0]["type"], "function");
         assert_eq!(value["tool_calls"][0]["function"]["name"], "search_mods");
         assert!(value.get("tool_call_id").is_none());
     }
@@ -773,6 +797,7 @@ mod tests {
                 tool_calls: Some(vec![ToolCall {
                     id: "c".to_string(),
                     index: 0,
+                    kind: function_type(),
                     function: FunctionCall {
                         name: "f".to_string(),
                         arguments: String::new(),
@@ -1001,6 +1026,7 @@ mod tests {
             tool_calls: Some(vec![ToolCall {
                 id: "call_prev".to_string(),
                 index: 0,
+                kind: function_type(),
                 function: FunctionCall {
                     name: "search_mods".to_string(),
                     arguments: r#"{"query": "sodium"}"#.to_string(),
@@ -1026,6 +1052,8 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1]["role"], "assistant");
         assert_eq!(messages[1]["tool_calls"][0]["id"], "call_prev");
+        // llama.cpp answers HTTP 500 "Missing tool call type" without it.
+        assert_eq!(messages[1]["tool_calls"][0]["type"], "function");
         assert_eq!(messages[2]["role"], "tool");
         assert_eq!(messages[2]["tool_call_id"], "call_prev");
         assert_eq!(messages[2]["content"], "found 3 versions");
@@ -1162,6 +1190,30 @@ mod tests {
             "unexpected message: {message}"
         );
         assert!(matches!(err, LlmError::Unreachable { .. }));
+    }
+
+    #[tokio::test]
+    async fn reachability_needs_only_an_answer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                let _ = stream
+                    .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let up = LlmClient::new(format!("http://{addr}/v1"), None, "m");
+        assert!(up.is_reachable(Duration::from_secs(5)).await);
+
+        let closed = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gone = closed.local_addr().unwrap();
+        drop(closed);
+        let down = LlmClient::new(format!("http://{gone}/v1"), None, "m");
+        assert!(!down.is_reachable(Duration::from_secs(5)).await);
     }
 
     #[tokio::test]

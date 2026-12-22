@@ -14,4 +14,4 @@ pub mod settings;
 pub use installation::{
     Installation, InstallationError, ModEntry, ModLoader, ModSource, PackEntry, ServerConfig,
 };
-pub use settings::{BackupSettings, LlmSettings, Settings};
+pub use settings::{BackupSettings, LlmProvider, LlmSettings, Settings};

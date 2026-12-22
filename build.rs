@@ -53,13 +53,7 @@ fn main() {
     res.set("OriginalFilename", "mc-manager.exe");
     res.set("LegalCopyright", "MC Manager");
     res.set("Comments", "Minecraft server & mod manager (eframe/egui)");
-
-    // 0.1.0.0 (MAJOR << 48 | MINOR << 32 | PATCH << 16 | BUILD)
-    let version = 1u64 << 32;
-    res.set_version_info(winres::VersionInfo::FILEVERSION, version);
-    res.set_version_info(winres::VersionInfo::PRODUCTVERSION, version);
-    res.set_version_info(winres::VersionInfo::FILEOS, 0x0004_0004); // Windows NT
-    res.set_version_info(winres::VersionInfo::FILETYPE, 1); // EXE
+    // winres takes the file and product version from Cargo.toml.
 
     if target_os_windows_host() {
         res.compile()

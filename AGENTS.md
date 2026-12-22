@@ -15,6 +15,8 @@ what the app does and how to build, package and troubleshoot it.
 | `src/app.rs`    | App state and the frame loop                                    |
 | `src/theme.rs`  | Shared colors, fonts and widgets                                |
 | `src/errors.rs` | Maps raw errors to friendly messages                            |
+| `build.sh`      | Builds and packages Windows and Linux, offers a release         |
+| `installer/`    | Windows (NSIS) and Linux installers                             |
 | `tests/`        | Integration tests, recorded API fixtures, `*_live.rs`           |
 
 `core`, `mods`, `model` and `llm` must not depend on `ui` or `app`.
@@ -22,15 +24,17 @@ what the app does and how to build, package and troubleshoot it.
 ## Workflow
 
 1. Read the code you are changing and its callers first.
-2. Make one focused change. Leave unrelated refactors for their own commit.
+2. Make one focused change. Leave unrelated refactors for later.
 3. Add or update tests with the change.
 4. Run the quality gates below.
 5. Update `README.md` when user-visible behavior changes.
-6. Commit.
+6. Raise the version (see Versions and releases).
+7. Leave the result uncommitted and report what changed. The owner reviews,
+   commits and pushes.
 
 ## Quality gates
 
-All three must pass before every commit:
+All three must pass before a change is handed over:
 
 ```sh
 cargo fmt --check
@@ -40,7 +44,7 @@ cargo test
 
 Fix the cause of a failure. Do not delete or `#[ignore]` a test, or add
 `#[allow(...)]`, just to get a pass. If a failure was there before your
-change, say so and fix it in a separate commit.
+change, say so and keep its fix separate.
 
 ## Code standard
 
@@ -84,15 +88,33 @@ change, say so and fix it in a separate commit.
 - Use temporary directories. Never touch the real `MCManager` data folder.
 - Wait for a condition with a deadline, not a fixed sleep.
 
-## Commits
+## Versions and releases
 
-- Commit after each completed feature or fix, once the gates pass.
-- One logical change per commit, with its tests and docs.
-- Write an imperative subject of at most 72 characters, for example
-  `Rebuild wizard catalog when the API key changes`. Use the body for the why.
-- Do not push, force-push or rewrite shared history unless asked.
-- Never commit build output (`target/`, `dist/`), `.tools/`, `.venv/`,
-  caches or local data.
+- Every feature, fix or other change to the app raises `version` in
+  `Cargo.toml`, once per handed-over change: the minor number for a feature
+  (`0.2.0` to `0.3.0`), the patch number for anything else (`0.2.0` to
+  `0.2.1`). Run `cargo build` so `Cargo.lock` follows.
+- `Cargo.toml` is the only place that holds the version. It must stay
+  `MAJOR.MINOR.PATCH`: the installer and the updater compare it.
+- The updater finds release files by name. Change the names in `build.sh` and
+  `src/core/app_update.rs` together, and keep the old names working for
+  copies that are already installed.
+- `./build.sh` offers to publish a new version as a GitHub release. Only the
+  owner answers that question. AI agents run it with `--no-release`.
+
+## Git
+
+The owner does everything that changes the repository or GitHub.
+
+- AI agents never commit, push, tag, stage, switch branches, rewrite history,
+  open pull requests or publish releases, even when a feature is finished.
+  Reading (`git status`, `git diff`, `git log`) is fine.
+- Suggest a commit message when handing over: an imperative subject of at most
+  72 characters, for example `Rebuild wizard catalog when the API key changes`,
+  with the why in the body.
+- One logical change per commit, with its tests, docs and version.
+- Build output (`target/`, `dist/`), `.tools/`, `.venv/`, caches and local data
+  never belong in a commit.
 
 ## Security
 

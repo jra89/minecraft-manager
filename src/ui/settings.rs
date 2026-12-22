@@ -1,4 +1,4 @@
-//! Settings tab: LLM, mod sources, Java, backups, appearance and data
+//! Settings tab: app updates, LLM, mod sources, Java, backups, appearance and data
 //! directory.
 //!
 //! Values are written through to `settings.json` on change: text fields
@@ -9,7 +9,9 @@ use eframe::egui::{self, RichText, Ui};
 
 use std::path::Path;
 
+use mc_manager::core::backup::BackupMeta;
 use mc_manager::core::java::{self, JavaManager, ManagedRuntime};
+use mc_manager::core::short_lived::{self, ShortLivedBackup};
 use mc_manager::model::installation::Installation;
 use mc_manager::model::Settings;
 
@@ -28,6 +30,8 @@ pub fn ui(state: &mut AppState, ui: &mut Ui) {
     );
     show_status(state, ui);
 
+    super::app_update::settings_section(state, ui);
+    ui.add_space(16.0);
     llm_section(state, ui);
     ui.add_space(16.0);
     mod_sources_section(state, ui);
@@ -82,8 +86,11 @@ fn labeled_edit(ui: &mut Ui, label: &str, buffer: &mut String, hint: &str, passw
 
 fn llm_section(state: &mut AppState, ui: &mut Ui) {
     theme::BlockPanel::new().title("Local LLM").show(ui, |ui| {
+        super::assistant::settings_section(state, ui);
+        ui.add_space(12.0);
         ui.label(
-            RichText::new("Chat answers come from a local LLM server (Ollama-compatible).").weak(),
+            RichText::new("My LLM server: any Ollama-compatible server (Ollama, LM Studio, llama.cpp, vLLM, …).")
+                .weak(),
         );
         ui.add_space(8.0);
 
@@ -349,6 +356,8 @@ fn backups_section(state: &mut AppState, ui: &mut Ui) {
     // established pattern: the drawing closures keep `state` usable).
     let mut backup_all_clicked = false;
     let mut delete_requested: Option<(String, String)> = None;
+    let mut restore_requested: Option<(String, String)> = None;
+    let mut delete_short_lived: Option<(String, String)> = None;
     theme::BlockPanel::new().title("Backups").show(ui, |ui| {
         let checkbox = theme::BlockCheckbox::new(
             &mut state.settings.backups.enabled,
@@ -381,58 +390,45 @@ fn backups_section(state: &mut AppState, ui: &mut Ui) {
                     ui.label(format!("Last backup: {}", format_relative(now, secs)));
                 }
                 None => {
-                    ui.label(RichText::new("No backups yet.").weak());
+                    ui.label(RichText::new("No configuration backups yet.").weak());
                 }
             }
         });
         ui.add_space(8.0);
-        // The stored backups, newest first, one row each (time, file
-        // count, size) with a per-backup delete button.
-        if state.backup_list.is_empty() {
+        // The stored backups, newest first, one row each with its delete
+        // button; short-lived ones are marked and can be restored.
+        let rows = backup_rows(state);
+        if rows.is_empty() {
             ui.label(
                 RichText::new("Backups land in the backups/ subdirectory of the data directory; the ten newest per installation are kept, older ones are deleted automatically.").weak(),
             );
         } else {
             ui.label(RichText::new("Stored backups (newest first):"));
-            let shown = state.backup_list.len().min(8);
-            for meta in &state.backup_list[..shown] {
-                let dir_name = meta.dir_name.clone();
-                let installation = meta.installation.clone();
-                let created_at = meta.created_at;
-                let file_count = meta.file_count;
-                let total_size = meta.total_size;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  {}",
-                            super::installations::format_unix_seconds(created_at),
-                            installation
-                        ))
-                        .size(12.0),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "{} file{} · {}",
-                            file_count,
-                            if file_count == 1 { "" } else { "s" },
-                            format_size(total_size)
-                        ))
-                        .weak()
-                        .size(12.0),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let delete = theme::BlockButton::new("Delete").size(11.0).danger().show(ui);
-                        if delete.clicked() {
-                            delete_requested = Some((installation, dir_name));
+            let shown = rows.len().min(MAX_BACKUP_ROWS);
+            let now = mc_manager::model::installation::now_secs();
+            for row in &rows[..shown] {
+                match row {
+                    BackupRow::Config(meta) => {
+                        if config_backup_row(ui, meta) {
+                            delete_requested = Some((meta.installation.clone(), meta.dir_name.clone()));
                         }
-                    });
-                });
+                    }
+                    BackupRow::ShortLived(backup) => match short_lived_row(ui, backup, now) {
+                        Some(ShortLivedClick::Restore) => {
+                            restore_requested = Some((backup.installation.clone(), backup.id.clone()))
+                        }
+                        Some(ShortLivedClick::Delete) => {
+                            delete_short_lived = Some((backup.installation.clone(), backup.id.clone()))
+                        }
+                        None => {}
+                    },
+                }
             }
-            if state.backup_list.len() > shown {
+            if rows.len() > shown {
                 ui.label(
                     RichText::new(format!(
                         "… and {} more (in {})",
-                        state.backup_list.len() - shown,
+                        rows.len() - shown,
                         state.data_dir.join("backups").display()
                     ))
                     .weak()
@@ -440,6 +436,15 @@ fn backups_section(state: &mut AppState, ui: &mut Ui) {
                 );
             }
         }
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(format!(
+                "Short-lived backups are whole copies the chat assistant saves before it changes or deletes an installation. Restore one to undo what it did; each is deleted after {} days.",
+                short_lived::LIFETIME.as_secs() / 86_400
+            ))
+            .weak()
+            .size(12.0),
+        );
     });
     if backup_all_clicked {
         state.request_backup_all();
@@ -447,6 +452,133 @@ fn backups_section(state: &mut AppState, ui: &mut Ui) {
     if let Some((installation, dir_name)) = delete_requested {
         state.delete_backup(installation, dir_name);
     }
+    if let Some((installation, id)) = restore_requested {
+        state.restore_short_lived(installation, id);
+    }
+    if let Some((installation, id)) = delete_short_lived {
+        state.delete_short_lived(installation, id);
+    }
+}
+
+/// How many stored backups the Settings tab lists.
+const MAX_BACKUP_ROWS: usize = 12;
+
+/// One row of the stored-backup list.
+enum BackupRow {
+    Config(BackupMeta),
+    ShortLived(ShortLivedBackup),
+}
+
+impl BackupRow {
+    fn created_at(&self) -> i64 {
+        match self {
+            Self::Config(meta) => meta.created_at,
+            Self::ShortLived(backup) => backup.created_at,
+        }
+    }
+}
+
+/// The configuration and short-lived backups together, newest first.
+fn backup_rows(state: &AppState) -> Vec<BackupRow> {
+    let mut rows: Vec<BackupRow> = state
+        .backup_list
+        .iter()
+        .cloned()
+        .map(BackupRow::Config)
+        .chain(
+            state
+                .short_lived_list
+                .iter()
+                .cloned()
+                .map(BackupRow::ShortLived),
+        )
+        .collect();
+    rows.sort_by_key(|row| std::cmp::Reverse(row.created_at()));
+    rows
+}
+
+/// A configuration backup's row. Returns whether Delete was clicked.
+fn config_backup_row(ui: &mut Ui, meta: &BackupMeta) -> bool {
+    let mut delete = false;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{}  {}",
+                super::installations::format_unix_seconds(meta.created_at),
+                meta.installation
+            ))
+            .size(12.0),
+        );
+        ui.label(
+            RichText::new(format!(
+                "{} file{} · {}",
+                meta.file_count,
+                if meta.file_count == 1 { "" } else { "s" },
+                format_size(meta.total_size)
+            ))
+            .weak()
+            .size(12.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            delete = theme::BlockButton::new("Delete")
+                .size(11.0)
+                .danger()
+                .show(ui)
+                .clicked();
+        });
+    });
+    delete
+}
+
+enum ShortLivedClick {
+    Restore,
+    Delete,
+}
+
+/// A short-lived backup's row, marked as such, with Restore and Delete.
+fn short_lived_row(ui: &mut Ui, backup: &ShortLivedBackup, now: i64) -> Option<ShortLivedClick> {
+    let mut click = None;
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{}  {}",
+                super::installations::format_unix_seconds(backup.created_at),
+                backup.installation
+            ))
+            .size(12.0),
+        );
+        ui.label(RichText::new("SHORT-LIVED").color(theme::ORANGE).size(11.0))
+            .on_hover_text("Saved automatically before the chat assistant changed this installation");
+        ui.label(
+            RichText::new(format!(
+                "{} · {} · deleted in {}",
+                backup.reason,
+                format_size(backup.size),
+                short_lived::time_left(backup.expires_at, now)
+            ))
+            .weak()
+            .size(12.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::BlockButton::new("Delete")
+                .size(11.0)
+                .danger()
+                .show(ui)
+                .clicked()
+            {
+                click = Some(ShortLivedClick::Delete);
+            }
+            if theme::BlockButton::new("Restore")
+                .size(11.0)
+                .show(ui)
+                .on_hover_text("Put the installation back the way it was then (its current state is kept as a new short-lived backup)")
+                .clicked()
+            {
+                click = Some(ShortLivedClick::Restore);
+            }
+        });
+    });
+    click
 }
 
 fn logs_section(state: &mut AppState, ui: &mut Ui) {
@@ -572,6 +704,74 @@ pub fn open_in_file_manager(path: &std::path::Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::{ClientSession, ClientStatus};
+    use mc_manager::model::installation::{create_installation, installation_dir};
+
+    fn state_with_hub(tag: &str) -> (std::path::PathBuf, tokio::runtime::Runtime, AppState) {
+        let dir = std::env::temp_dir().join(format!(
+            "mc-manager-settings-ui-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        create_installation(&dir, "Hub", "1.21.1", false).unwrap();
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let state = AppState::from_data_dir(dir.clone(), runtime.handle().clone());
+        (dir, runtime, state)
+    }
+
+    #[test]
+    fn short_lived_backups_are_listed_with_the_others_newest_first() {
+        let (dir, _runtime, mut state) = state_with_hub("rows");
+        mc_manager::core::backup::backup_installation(&dir, "Hub").unwrap();
+        let mut backup = short_lived::save(&dir, "Hub", "Before the assistant removed A").unwrap();
+        state.refresh_backups();
+        let rows = backup_rows(&state);
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().any(|r| matches!(r, BackupRow::ShortLived(_))));
+        assert!(rows.iter().any(|r| matches!(r, BackupRow::Config(_))));
+
+        backup.created_at = i64::MAX;
+        state.short_lived_list = vec![backup];
+        assert!(matches!(backup_rows(&state)[0], BackupRow::ShortLived(_)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_lived_backup_restores_unless_the_game_runs() {
+        let (dir, _runtime, mut state) = state_with_hub("restore");
+        let mods = installation_dir(&dir, "Hub").join("mods");
+        std::fs::write(mods.join("a.jar"), "a").unwrap();
+        let backup = short_lived::save(&dir, "Hub", "Before the assistant removed A").unwrap();
+        std::fs::remove_file(mods.join("a.jar")).unwrap();
+
+        state.client = Some(ClientSession {
+            installation: "Hub".into(),
+            status: ClientStatus::Running,
+            pid: None,
+            java: None,
+            log_path: std::path::PathBuf::new(),
+            progress: None,
+            java_download: None,
+            started_at: None,
+        });
+        state.restore_short_lived("Hub".into(), backup.id.clone());
+        assert!(!mods.join("a.jar").exists(), "refused while the game runs");
+
+        state.client = None;
+        state.restore_short_lived("Hub".into(), backup.id.clone());
+        assert!(mods.join("a.jar").exists());
+        assert_eq!(
+            state.short_lived_list.len(),
+            1,
+            "the replaced state is kept"
+        );
+        assert_ne!(state.short_lived_list[0].id, backup.id);
+
+        let id = state.short_lived_list[0].id.clone();
+        state.delete_short_lived("Hub".into(), id);
+        assert!(state.short_lived_list.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn format_size_buckets() {

@@ -231,13 +231,46 @@ pub fn bevel_edges(
     dark: f32,
     pressed: bool,
 ) {
-    let (l, d) = if pressed {
-        (dark, light)
-    } else {
-        (light, dark)
+    let light_c = adjust_gamma(base, light);
+    let dark_c = adjust_gamma(base, dark);
+    paint_bevel(painter, rect, light_c, dark_c, pressed);
+}
+
+/// The bevel of [`BlockButton`] and [`GrassButton`]: edges mixed toward
+/// white and black rather than scaled, so the highlight still shows on a
+/// dark fill (scaling barely lightens it, leaving mostly shadow).
+fn button_bevel(painter: &Painter, rect: egui::Rect, base: Color32, pressed: bool) {
+    let light = mix(base, Color32::WHITE, 0.22);
+    let dark = mix(base, Color32::BLACK, 0.35);
+    paint_bevel(painter, rect, light, dark, pressed);
+}
+
+/// `color` moved `amount` (0–1) of the way toward `toward`.
+fn mix(color: Color32, toward: Color32, amount: f32) -> Color32 {
+    let channel = |from: u8, to: u8| {
+        (f32::from(from) + (f32::from(to) - f32::from(from)) * amount).round() as u8
     };
-    let light_c = adjust_gamma(base, l);
-    let dark_c = adjust_gamma(base, d);
+    Color32::from_rgb(
+        channel(color.r(), toward.r()),
+        channel(color.g(), toward.g()),
+        channel(color.b(), toward.b()),
+    )
+}
+
+/// Light 2px edges top/left and dark ones bottom/right (swapped when
+/// `pressed`).
+fn paint_bevel(
+    painter: &Painter,
+    rect: egui::Rect,
+    light_c: Color32,
+    dark_c: Color32,
+    pressed: bool,
+) {
+    let (light_c, dark_c) = if pressed {
+        (dark_c, light_c)
+    } else {
+        (light_c, dark_c)
+    };
     let e = 2.0_f32;
     // Filled edge rects (no stroke centering ambiguity), drawn so the
     // dark edges win the three shared corners.
@@ -337,15 +370,20 @@ fn draw_block_button(ui: &mut Ui, spec: &ButtonSpec, label: &str) -> egui::Respo
     let (rect, response) = ui.allocate_exact_size(size, sense);
 
     let pressed = spec.forced_active || response.is_pointer_button_down_on();
-    let base = if !spec.enabled {
-        adjust_gamma(spec.base, 0.5)
-    } else if pressed {
-        adjust_gamma(spec.base, 0.85)
-    } else if response.hovered() {
-        adjust_gamma(spec.base, 1.10)
-    } else {
-        spec.base
+    // Mixed, not scaled: scaling also scales the alpha, and the dark
+    // background showing through looked like a shade over the button.
+    let state_color = |color: Color32| {
+        if !spec.enabled {
+            mix(color, WIDGET, 0.6)
+        } else if pressed {
+            mix(color, Color32::BLACK, 0.12)
+        } else if response.hovered() {
+            mix(color, Color32::WHITE, 0.08)
+        } else {
+            color
+        }
     };
+    let base = state_color(spec.base);
     let fg = if spec.enabled { spec.fg } else { TEXT_WEAK };
 
     let painter = ui.painter_at(rect);
@@ -355,9 +393,9 @@ fn draw_block_button(ui: &mut Ui, spec: &ButtonSpec, label: &str) -> egui::Respo
             egui::pos2(rect.left(), rect.top() + 2.0),
             egui::pos2(rect.right(), rect.top() + 5.0),
         );
-        painter.rect_filled(strip, Rounding::ZERO, adjust_gamma(GRASS_TOP, 0.95));
+        painter.rect_filled(strip, Rounding::ZERO, state_color(GRASS_TOP));
     }
-    bevel_edges(&painter, rect, base, 1.35, 0.60, pressed);
+    button_bevel(&painter, rect, base, pressed);
     if !label.is_empty() {
         let offset = if pressed {
             Vec2::splat(1.0)
@@ -371,7 +409,7 @@ fn draw_block_button(ui: &mut Ui, spec: &ButtonSpec, label: &str) -> egui::Respo
                 Align2::CENTER_CENTER,
                 label,
                 font_id.clone(),
-                Color32::from_black_alpha(110),
+                Color32::from_black_alpha(70),
             );
         }
         painter.text(
@@ -1572,5 +1610,55 @@ mod glyph_tests {
             .filter(|c| !ctx.fonts(|f| f.has_glyph(&eframe::egui::FontId::proportional(13.0), *c)))
             .collect();
         assert!(missing.is_empty(), "missing glyphs: {missing:?}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The fills a button paints, for each `enabled` state.
+    fn button_fills(enabled: bool) -> Vec<Color32> {
+        let ctx = egui::Context::default();
+        let out = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                GrassButton::new("PLAY").enabled(enabled).show(ui);
+                BlockButton::new("Restore").enabled(enabled).show(ui);
+            });
+        });
+        out.shapes
+            .iter()
+            .filter_map(|clipped| match &clipped.shape {
+                egui::Shape::Rect(rect) => Some(rect.fill),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A see-through fill let the background darken the button, which
+    /// looked like a shade over it (the disabled Play button).
+    #[test]
+    fn buttons_paint_solid_colors_in_every_state() {
+        for enabled in [true, false] {
+            let fills = button_fills(enabled);
+            assert!(fills.len() > 4, "{fills:?}");
+            for fill in fills.iter().filter(|fill| **fill != Color32::TRANSPARENT) {
+                assert_eq!(fill.a(), 255, "enabled {enabled}: {fills:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mixing_moves_part_of_the_way() {
+        let base = Color32::from_rgb(0x2C, 0x2F, 0x2C);
+        assert_eq!(mix(base, Color32::WHITE, 0.0), base);
+        assert_eq!(mix(base, Color32::WHITE, 1.0), Color32::WHITE);
+        assert_eq!(
+            mix(Color32::from_rgb(0, 100, 200), Color32::BLACK, 0.5),
+            Color32::from_rgb(0, 50, 100)
+        );
+        // The highlight on a dark fill is clearly lighter, unlike scaling.
+        let scaled = adjust_gamma(base, 1.35).r();
+        assert!(mix(base, Color32::WHITE, 0.22).r() >= scaled + 30);
     }
 }

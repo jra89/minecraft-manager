@@ -46,6 +46,7 @@ fn main() -> anyhow::Result<()> {
             base_url: "http://127.0.0.1:9999/v1".to_string(),
             api_key: Some("sk-test".to_string()),
             model: "roundtrip-test".to_string(),
+            ..Default::default()
         },
         curseforge_api_key: Some("cf-test".to_string()),
         auto_java_download: false,

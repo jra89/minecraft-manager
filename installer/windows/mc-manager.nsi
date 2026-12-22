@@ -1,7 +1,7 @@
 ; MC Manager — Windows installer (NSIS 3, Unicode, 64-bit stub)
 ;
-; Built by ../../build-win.sh, which passes:
-;   /DAPP_VERSION=0.1.0          version from Cargo.toml
+; Built by ../../build.sh, which passes:
+;   /DAPP_VERSION=<x.y.z>        version from Cargo.toml
 ;   /DSRC_DIR=<dir>              folder with mc-manager.exe, icon.ico, icon.png
 ;   /DOUT_FILE=<path>            where to write the setup .exe
 ;
@@ -9,6 +9,11 @@
 ;   %LOCALAPPDATA%\Programs\MC Manager
 ; which matches where the app keeps its data (%LOCALAPPDATA%\MCManager).
 ; The uninstaller leaves that data alone unless the user asks to delete it.
+;
+; An existing installation is updated in place: an older version after asking,
+; the same or a newer one is left alone. The app updates itself by running this
+; setup with /UPDATE, which asks nothing, waits for the app to close and starts
+; it again.
 
 Unicode true
 Target amd64-unicode
@@ -36,6 +41,13 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "FileFunc.nsh"
 !include "LogicLib.nsh"
+!include "Sections.nsh"
+!include "WordFunc.nsh"
+
+; "1" when an older version is replaced.
+Var Updating
+; "1" when the app itself started this setup (/UPDATE).
+Var FromApp
 
 Name "${APP_NAME}"
 OutFile "${OUT_FILE}"
@@ -65,10 +77,15 @@ VIAddVersionKey "LegalCopyright"  "${APP_PUBLISHER}"
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${APP_EXE}"
 !define MUI_FINISHPAGE_RUN_TEXT "Start ${APP_NAME} now"
 
+; An update keeps the choices made when installing.
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_COMPONENTS
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenUpdating
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
+!define MUI_PAGE_CUSTOMFUNCTION_PRE SkipWhenFromApp
 !insertmacro MUI_PAGE_FINISH
 
 !insertmacro MUI_UNPAGE_CONFIRM
@@ -94,9 +111,27 @@ VIAddVersionKey "LegalCopyright"  "${APP_PUBLISHER}"
   !undef _DWR_ID
 !macroend
 
-Function .onInit
-  ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "${APP_NAME} requires 64-bit Windows." /SD IDOK
+; The app that started this setup is closing: give it up to 30 seconds.
+Function WaitForApp
+  DetailPrint "Waiting for ${APP_NAME} to close..."
+  ${For} $R0 1 60
+    ClearErrors
+    Delete "$INSTDIR\${APP_EXE}"
+    ${IfNot} ${Errors}
+      ${Break}
+    ${EndIf}
+    Sleep 500
+  ${Next}
+FunctionEnd
+
+Function SkipWhenUpdating
+  ${If} $Updating == 1
+    Abort
+  ${EndIf}
+FunctionEnd
+
+Function SkipWhenFromApp
+  ${If} $FromApp == 1
     Abort
   ${EndIf}
 FunctionEnd
@@ -108,6 +143,9 @@ Section "!${APP_NAME}" SecApp
   SetOutPath "$INSTDIR"
   ; Upgrading over a running copy would fail half-way; check first.
   ${If} ${FileExists} "$INSTDIR\${APP_EXE}"
+    ${If} $FromApp == 1
+      Call WaitForApp
+    ${EndIf}
     !insertmacro DeleteWithRetry "$INSTDIR\${APP_EXE}"
   ${EndIf}
 
@@ -145,6 +183,61 @@ SectionEnd
   !insertmacro MUI_DESCRIPTION_TEXT ${SecApp}     "The ${APP_NAME} application (required)."
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "Put a ${APP_NAME} shortcut on the desktop."
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
+
+; ---------------------------------------------------------------- start and end
+
+Function .onInit
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "${APP_NAME} requires 64-bit Windows." /SD IDOK
+    Abort
+  ${EndIf}
+
+  ${GetParameters} $R0
+  ClearErrors
+  ${GetOptions} $R0 "/UPDATE" $R1
+  ${IfNot} ${Errors}
+    StrCpy $FromApp 1
+    SetAutoClose true
+  ${EndIf}
+
+  ; An entry without the program is a damaged installation: install normally.
+  ReadRegStr $R0 HKCU "${UNINST_KEY}" "DisplayVersion"
+  ReadRegStr $R1 HKCU "${UNINST_KEY}" "InstallLocation"
+  ${If} $R0 == ""
+  ${OrIf} $R1 == ""
+  ${OrIfNot} ${FileExists} "$R1\${APP_EXE}"
+    Return
+  ${EndIf}
+
+  ; $R2: 0 = same version, 1 = installed is older, 2 = installed is newer
+  ${VersionCompare} "${APP_VERSION}" "$R0" $R2
+  ${If} $R2 == 0
+    MessageBox MB_OK|MB_ICONINFORMATION \
+      "${APP_NAME} ${APP_VERSION} is already installed. There is nothing to update." /SD IDOK
+    Quit
+  ${ElseIf} $R2 == 2
+    MessageBox MB_OK|MB_ICONINFORMATION \
+      "A newer version of ${APP_NAME} ($R0) is already installed. There is nothing to update." /SD IDOK
+    Quit
+  ${EndIf}
+  ${If} $FromApp != 1
+    MessageBox MB_YESNO|MB_ICONQUESTION \
+      "${APP_NAME} $R0 is installed.$\r$\n$\r$\nUpdate it to version ${APP_VERSION}? Your installations, worlds and settings are kept." \
+      /SD IDYES IDYES update
+    Quit
+    update:
+  ${EndIf}
+  StrCpy $Updating 1
+  StrCpy $INSTDIR $R1
+  ; The desktop shortcut stays as it is, or stays away.
+  !insertmacro UnselectSection ${SecDesktop}
+FunctionEnd
+
+Function .onInstSuccess
+  ${If} $FromApp == 1
+    Exec '"$INSTDIR\${APP_EXE}"'
+  ${EndIf}
+FunctionEnd
 
 ; ---------------------------------------------------------------- uninstall
 
