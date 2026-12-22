@@ -10,6 +10,8 @@ everything via integrated mod databases (**Modrinth** always, **CurseForge**
 with an optional API key), add mods and resource packs.
 Talk to a local LLM in the Chat tab that can do all of it for you.
 
+![MC Manager's Installations tab with the Christmas theme](screenshot.png)
+
 
 ## Quick start
 
