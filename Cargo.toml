@@ -1,6 +1,6 @@
 [package]
 name = "mc-manager"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "Minecraft server and mod manager with a Minecraft-themed UI"
 repository = "https://github.com/jra89/minecraft-manager"
