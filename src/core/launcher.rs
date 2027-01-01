@@ -38,6 +38,10 @@ use crate::mods::catalog::loader_label;
 
 /// Launcher brand passed to the game (`-Dminecraft.launcher.brand`).
 pub const LAUNCHER_NAME: &str = "mc-manager";
+/// JVM option for the directories native libraries are loaded from.
+const LIBRARY_PATH_ARG: &str = "-Djava.library.path=";
+/// Directory inside `data/natives` for [`LaunchContext::natives_work_dir`].
+const NATIVES_WORK_DIR: &str = "unpacked";
 /// Default resolution used when a version asks for
 /// `${resolution_width}`/`${resolution_height}` (only reached when the
 /// `has_custom_resolution` feature would be set).
@@ -133,9 +137,13 @@ pub struct LaunchContext {
     pub max_heap_arg: String,
     /// Classpath entries (library jars + client jar), in order.
     pub classpath: Vec<PathBuf>,
-    /// Extracted natives directories (one per native artifact); joined with
-    /// the platform separator for `-Djava.library.path`.
+    /// Extracted natives directories (one per native artifact), all put on
+    /// `-Djava.library.path`.
     pub natives: Vec<PathBuf>,
+    /// The one directory for `${natives_directory}`, where JNA, LWJGL and
+    /// Netty unpack libraries while the game runs. Never a list: Windows
+    /// cannot create a path with `;` and `C:` inside.
+    pub natives_work_dir: PathBuf,
     /// Root of the libraries a mod loader looks up itself
     /// (`${library_directory}`).
     pub libraries_dir: PathBuf,
@@ -309,7 +317,10 @@ fn build_substitutions(version: &VersionManifest, ctx: &LaunchContext) -> BTreeM
     v.insert("resolution_width".into(), DEFAULT_RESOLUTION.0.to_string());
     v.insert("resolution_height".into(), DEFAULT_RESOLUTION.1.to_string());
     v.insert("classpath".into(), join_paths(&ctx.classpath));
-    v.insert("natives_directory".into(), join_paths(&ctx.natives));
+    v.insert(
+        "natives_directory".into(),
+        ctx.natives_work_dir.display().to_string(),
+    );
     v.insert(
         "library_directory".into(),
         ctx.libraries_dir.display().to_string(),
@@ -427,6 +438,14 @@ pub fn build_arguments(
     if let Some(obj) = version.arguments.as_object() {
         if obj.contains_key("game") || obj.contains_key("jvm") {
             let mut jvm = expand_argument_list(obj.get("jvm"), &ctx.rules, &vars)?;
+            // The only option that takes a list of directories.
+            for arg in &mut jvm {
+                if let Some(path) = arg.strip_prefix(LIBRARY_PATH_ARG) {
+                    let mut dirs = ctx.natives.clone();
+                    dirs.push(PathBuf::from(path));
+                    *arg = format!("{LIBRARY_PATH_ARG}{}", join_paths(&dirs));
+                }
+            }
             if !jvm.iter().any(|a| a.starts_with("-Xmx")) {
                 jvm.insert(0, ctx.max_heap_arg.clone());
             }
@@ -443,7 +462,7 @@ pub fn build_arguments(
     })?;
     let jvm = vec![
         ctx.max_heap_arg.clone(),
-        format!("-Djava.library.path={}", join_paths(&ctx.natives)),
+        format!("{LIBRARY_PATH_ARG}{}", join_paths(&ctx.natives)),
         "-cp".into(),
         join_paths(&ctx.classpath),
     ];
@@ -562,6 +581,15 @@ async fn build_launch_command_inner(
     let mut classpath = build_classpath(&version, data_dir, &rules);
     let natives = client_install::native_dirs(&version, data_dir, &rules);
     let required = [classpath.as_slice(), natives.as_slice()].concat();
+    let natives_work_dir = data_dir
+        .join(client_install::NATIVES_DIR)
+        .join(NATIVES_WORK_DIR);
+    if let Err(source) = std::fs::create_dir_all(&natives_work_dir) {
+        return Err(LauncherError::Io {
+            path: natives_work_dir,
+            source,
+        });
+    }
 
     let on_progress = Arc::new(Mutex::new(on_progress));
 
@@ -661,6 +689,7 @@ async fn build_launch_command_inner(
         max_heap_arg: installation.max_heap_arg(),
         classpath,
         natives,
+        natives_work_dir,
         libraries_dir,
         rules,
         version_type: version.kind.clone(),
@@ -1011,6 +1040,7 @@ mod tests {
                 PathBuf::from("/data/natives/aaa"),
                 PathBuf::from("/data/natives/bbb"),
             ],
+            natives_work_dir: PathBuf::from("/data/natives/unpacked"),
             libraries_dir: PathBuf::from("/data/libraries"),
             rules: linux_rules(),
             version_type: "release".into(),
@@ -1111,8 +1141,17 @@ mod tests {
             .expect("-Djava.library.path present");
         assert_eq!(
             libpath,
-            "-Djava.library.path=/data/natives/aaa:/data/natives/bbb"
+            "-Djava.library.path=/data/natives/aaa:/data/natives/bbb:/data/natives/unpacked"
         );
+        // Everything else takes one directory; a list stops JNA on Windows.
+        for option in [
+            "jna.tmpdir",
+            "org.lwjgl.system.SharedLibraryExtractPath",
+            "io.netty.native.workdir",
+        ] {
+            let expected = format!("-D{option}=/data/natives/unpacked");
+            assert!(args.contains(&expected), "{expected} in {joined}");
+        }
 
         // Classpath: both entries, `-cp` before it.
         let cp_idx = args.iter().position(|a| a == "-cp").expect("-cp present");
@@ -1200,6 +1239,24 @@ mod tests {
         let ctx = test_ctx();
         let err = build_arguments(&version, &ctx).unwrap_err();
         assert!(matches!(err, LauncherError::InvalidArguments(_)));
+    }
+
+    /// Minecraft 26.2 and later add a subdirectory per library.
+    #[test]
+    fn natives_subdirectories_stay_single_paths() {
+        let mut version = fixture_1_21_11();
+        version.arguments = serde_json::json!({"game": [], "jvm": [
+            "-Djava.library.path=${natives_directory}/java",
+            "-Djna.tmpdir=${natives_directory}/jna"
+        ]});
+        let (jvm, _) = build_arguments(&version, &test_ctx()).unwrap();
+        assert_eq!(
+            jvm[1..],
+            [
+                "-Djava.library.path=/data/natives/aaa:/data/natives/bbb:/data/natives/unpacked/java",
+                "-Djna.tmpdir=/data/natives/unpacked/jna"
+            ]
+        );
     }
 
     // -- pre-1.13 minecraftArguments ------------------------------------------
@@ -1549,6 +1606,7 @@ mod tests {
         assert!(plan.args.windows(2).any(|w| w == ["--accessToken", "0"]));
 
         // Only this version's own natives are on the library path.
+        let work_dir = own_natives.with_file_name(NATIVES_WORK_DIR);
         let libpath = plan
             .args
             .iter()
@@ -1556,8 +1614,15 @@ mod tests {
             .unwrap();
         assert_eq!(
             *libpath,
-            format!("-Djava.library.path={}", own_natives.display())
+            format!(
+                "-Djava.library.path={}",
+                join_paths(&[own_natives, work_dir.clone()])
+            )
         );
+        assert!(plan
+            .args
+            .contains(&format!("-Djna.tmpdir={}", work_dir.display())));
+        assert!(work_dir.is_dir(), "created before the game starts");
 
         // Substitution was applied to every argument.
         for arg in &plan.args {
