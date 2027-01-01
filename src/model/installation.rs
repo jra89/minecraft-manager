@@ -25,6 +25,7 @@ use crate::core::loader;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
+use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,6 +41,14 @@ pub const COMMON_SUBDIRS: [&str; 4] = ["mods", "resourcepacks", "config", "logs"
 /// Subdirectory created only when the installation runs a dedicated server.
 pub const SERVER_SUBDIR: &str = "server";
 
+/// Memory (GB) the user can give an installation.
+pub const MEMORY_GB_RANGE: RangeInclusive<u32> = 1..=64;
+/// Memory (GB) for vanilla Minecraft when the user did not choose.
+const VANILLA_MEMORY_GB: u32 = 2;
+/// Memory (GB) with a mod loader when the user did not choose; mods need
+/// more than vanilla.
+const MODDED_MEMORY_GB: u32 = 4;
+
 /// Maximum length of an installation name (it becomes a directory name).
 const MAX_NAME_LEN: usize = 100;
 
@@ -51,6 +60,12 @@ pub enum InstallationError {
 
     #[error("invalid Minecraft version {0:?}")]
     InvalidMcVersion(String),
+
+    #[error(
+        "{0} GB of memory is not possible: choose {} to {} GB",
+        MEMORY_GB_RANGE.start(), MEMORY_GB_RANGE.end()
+    )]
+    InvalidMemory(u32),
 
     #[error("installation {0} already exists")]
     AlreadyExists(String),
@@ -193,6 +208,10 @@ pub struct Installation {
     /// installations created from scratch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Most memory (GB) Java may use, for the game and for the dedicated
+    /// server each (`None` = [`Installation::default_memory_gb`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_gb: Option<u32>,
 }
 
 /// A mod loader (or server platform) and its version, e.g. `forge 47.2.0`.
@@ -228,7 +247,26 @@ impl Installation {
             },
             loader: None,
             imported_from: None,
+            memory_gb: None,
         }
+    }
+
+    /// Memory (GB) used when the user did not choose an amount.
+    pub fn default_memory_gb(&self) -> u32 {
+        if self.active_loader().is_some() {
+            MODDED_MEMORY_GB
+        } else {
+            VANILLA_MEMORY_GB
+        }
+    }
+
+    /// The Java argument that limits the memory, e.g. `-Xmx4G`.
+    pub fn max_heap_arg(&self) -> String {
+        // Clamped, because a manifest can be edited by hand.
+        let gb = self.memory_gb.map_or(self.default_memory_gb(), |gb| {
+            gb.clamp(*MEMORY_GB_RANGE.start(), *MEMORY_GB_RANGE.end())
+        });
+        format!("-Xmx{gb}G")
     }
 
     /// The mod loader that is started with the game (`None` = vanilla,
@@ -489,6 +527,24 @@ pub fn set_installation_version(
     Ok(installation)
 }
 
+/// Set how much memory (GB) an installation may use and save it; `None`
+/// goes back to the default. Applies from the next start.
+pub fn set_installation_memory(
+    data_dir: &Path,
+    name: &str,
+    memory_gb: Option<u32>,
+) -> Result<Installation, InstallationError> {
+    if let Some(gb) = memory_gb.filter(|gb| !MEMORY_GB_RANGE.contains(gb)) {
+        return Err(InstallationError::InvalidMemory(gb));
+    }
+    let mut installation = load_installation(data_dir, name)?;
+    if installation.memory_gb != memory_gb {
+        installation.memory_gb = memory_gb;
+        save_installation(data_dir, &mut installation)?;
+    }
+    Ok(installation)
+}
+
 /// Write the manifest to `{dir}/mc-manager.json` via temp-file + rename so a
 /// crashed write can never leave a truncated manifest behind.
 fn write_manifest_atomic(dir: &Path, installation: &Installation) -> Result<(), InstallationError> {
@@ -596,6 +652,48 @@ mod tests {
         ));
         assert!(matches!(
             set_installation_version(&dir, "Missing", "1.21.1"),
+            Err(InstallationError::NotFound(_))
+        ));
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn memory_defaults_depend_on_the_loader_and_the_choice_wins() {
+        let mut inst = Installation::new("Test", "1.21.1", true);
+        assert_eq!(inst.max_heap_arg(), "-Xmx2G");
+        inst.loader = Some(loader::Loader::NeoForge.into());
+        assert_eq!(inst.max_heap_arg(), "-Xmx4G");
+        inst.memory_gb = Some(10);
+        assert_eq!(inst.max_heap_arg(), "-Xmx10G");
+        // Edited by hand.
+        inst.memory_gb = Some(0);
+        assert_eq!(inst.max_heap_arg(), "-Xmx1G");
+        inst.memory_gb = Some(u32::MAX);
+        assert_eq!(inst.max_heap_arg(), "-Xmx64G");
+    }
+
+    #[test]
+    fn set_installation_memory_saves_resets_and_validates() {
+        let dir = temp_data_dir();
+        create_installation(&dir, "Test", "1.21.1", false).unwrap();
+        let text = || fs::read_to_string(manifest_path(&installation_dir(&dir, "Test"))).unwrap();
+        assert!(!text().contains("memoryGb"));
+
+        set_installation_memory(&dir, "Test", Some(8)).unwrap();
+        assert!(text().contains("\"memoryGb\": 8"));
+        for gb in [0, 65] {
+            assert!(matches!(
+                set_installation_memory(&dir, "Test", Some(gb)),
+                Err(InstallationError::InvalidMemory(_))
+            ));
+        }
+        let loaded = load_installation(&dir, "Test").unwrap();
+        assert_eq!(loaded.memory_gb, Some(8));
+
+        set_installation_memory(&dir, "Test", None).unwrap();
+        assert!(!text().contains("memoryGb"));
+        assert!(matches!(
+            set_installation_memory(&dir, "Missing", Some(8)),
             Err(InstallationError::NotFound(_))
         ));
         cleanup(&dir);

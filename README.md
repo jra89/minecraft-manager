@@ -25,6 +25,9 @@ Talk to a local LLM in the Chat tab that can do all of it for you.
 3. **Add mods & packs** - *Library tab*: pick the installation, search
    (Modrinth by default), and add what you like. Dependencies
    are pulled in automatically.
+4. **Give it more memory (optional)** - *Installations -> Edit*: choose how
+   much RAM the game and its dedicated server may each use. The default is
+   2 GB, or 4 GB with a mod loader; large mod packs often need 6 to 8 GB.
 
 
 ## Development

@@ -14,6 +14,7 @@ use mc_manager::core::mojang;
 use mc_manager::model::Installation;
 
 use super::installation_change::draw_restore_points;
+use super::installation_edit::InstallationEdit;
 use crate::app::{AppState, ClientStatus};
 use crate::theme;
 
@@ -612,6 +613,11 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
                 }
                 add.on_hover_text("The installed mods need one. The right one is picked for them, and a restore point with your worlds is saved first.");
             }
+            let edit = theme::BlockButton::new("Edit").show(ui);
+            if edit.clicked() {
+                state.installation_edit = Some(InstallationEdit::new(inst));
+            }
+            edit.on_hover_text("Choose how much memory (RAM) this installation may use");
             let open = theme::BlockButton::new(OPEN_FOLDER_LABEL).show(ui);
             let open_clicked = open.clicked();
             let dir = inst.dir(&state.data_dir);

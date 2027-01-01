@@ -5,6 +5,7 @@ pub mod assistant;
 pub mod chat;
 pub mod import;
 pub mod installation_change;
+pub mod installation_edit;
 pub mod installations;
 pub mod library;
 pub mod low_disk;

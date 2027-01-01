@@ -30,14 +30,12 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use super::client_install::{self, ClientInstaller, InstallOptions, InstallProgress, RuleContext};
 use super::java::{self, JavaDownloadProgress, JavaError, JavaManager, JavaProgressFn};
-use super::loader::{self, LoaderError, Loaders};
+use super::loader::{LoaderError, Loaders};
 use super::mojang::{self, MojangClient, MojangError, VersionManifest};
 use super::restore_point;
 use crate::model::Installation;
 use crate::mods::catalog::loader_label;
 
-/// Default maximum heap for the client (`-Xmx2G`).
-pub const DEFAULT_MAX_RAM: &str = "2G";
 /// Launcher brand passed to the game (`-Dminecraft.launcher.brand`).
 pub const LAUNCHER_NAME: &str = "mc-manager";
 /// Default resolution used when a version asks for
@@ -131,8 +129,8 @@ pub struct LaunchContext {
     pub player_name: String,
     /// Deterministic v4-style offline UUID for the installation.
     pub uuid: String,
-    /// Max heap for `-Xmx` (ignored when the version JSON already sets one).
-    pub max_ram: String,
+    /// The `-Xmx` argument (ignored when the version JSON already sets one).
+    pub max_heap_arg: String,
     /// Classpath entries (library jars + client jar), in order.
     pub classpath: Vec<PathBuf>,
     /// Extracted natives directories (one per native artifact); joined with
@@ -413,7 +411,7 @@ fn expand_argument_list(
 ///
 /// For 1.13+ (the `arguments` object with `jvm`/`game` lists) the lists are
 /// expanded with rule evaluation and variable substitution, and a
-/// `-Xmx{max_ram}` argument is prepended when the version does not set one
+/// `-Xmx` argument is prepended when the version does not set one
 /// itself. For pre-1.13 (`minecraftArguments` string) a conventional JVM
 /// argument list is synthesized.
 ///
@@ -430,7 +428,7 @@ pub fn build_arguments(
         if obj.contains_key("game") || obj.contains_key("jvm") {
             let mut jvm = expand_argument_list(obj.get("jvm"), &ctx.rules, &vars)?;
             if !jvm.iter().any(|a| a.starts_with("-Xmx")) {
-                jvm.insert(0, format!("-Xmx{}", ctx.max_ram));
+                jvm.insert(0, ctx.max_heap_arg.clone());
             }
             let game = expand_argument_list(obj.get("game"), &ctx.rules, &vars)?;
             return Ok((jvm, game));
@@ -444,7 +442,7 @@ pub fn build_arguments(
         )
     })?;
     let jvm = vec![
-        format!("-Xmx{}", ctx.max_ram),
+        ctx.max_heap_arg.clone(),
         format!("-Djava.library.path={}", join_paths(&ctx.natives)),
         "-cp".into(),
         join_paths(&ctx.classpath),
@@ -634,7 +632,6 @@ async fn build_launch_command_inner(
 
     // 7. The mod loader, installed on first use.
     let mut libraries_dir = data_dir.join(mojang::LIBRARIES_DIR);
-    let mut max_ram = DEFAULT_MAX_RAM;
     if let Some(kind) = installation.active_loader() {
         report(
             &on_progress,
@@ -653,7 +650,6 @@ async fn build_launch_command_inner(
         classpath = client.classpath()?;
         classpath.extend(build_classpath(&version, data_dir, &rules));
         libraries_dir = client.libraries_dir;
-        max_ram = loader::MODDED_MAX_RAM;
     }
 
     // 8. Argument lists with offline identity.
@@ -662,7 +658,7 @@ async fn build_launch_command_inner(
         assets_root,
         player_name: offline_player_name(&installation.name),
         uuid: offline_uuid(&installation.name),
-        max_ram: max_ram.to_string(),
+        max_heap_arg: installation.max_heap_arg(),
         classpath,
         natives,
         libraries_dir,
@@ -1004,7 +1000,7 @@ mod tests {
             assets_root: PathBuf::from("/data/assets"),
             player_name: "My_Minecraft".into(),
             uuid: "01234567-89ab-4cde-8f01-23456789abcd".into(),
-            max_ram: DEFAULT_MAX_RAM.to_string(),
+            max_heap_arg: "-Xmx2G".into(),
             classpath: vec![
                 PathBuf::from("/data/libraries/com/mojang/authlib/6.0.44/authlib-6.0.44.jar"),
                 PathBuf::from(
@@ -1537,6 +1533,11 @@ mod tests {
             "{joined}"
         );
         assert!(plan.args.contains(&"-Xmx2G".to_string()), "{joined}");
+        let mut more = inst.clone();
+        more.memory_gb = Some(8);
+        let args = build_launch_command(&data_dir, &more).await.unwrap().args;
+        let heap: Vec<_> = args.iter().filter(|a| a.starts_with("-Xmx")).collect();
+        assert_eq!(heap, ["-Xmx8G"], "the chosen memory");
 
         // Offline identity derived from the installation name.
         assert!(

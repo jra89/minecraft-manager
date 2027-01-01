@@ -53,8 +53,6 @@ use super::restore_point;
 use super::server_files::{self, ServerFilesError};
 use crate::model::installation::{self, Installation};
 
-/// Default maximum heap for the dedicated server (`-Xmx2G`).
-pub const DEFAULT_SERVER_MAX_RAM: &str = "2G";
 /// How long the stop sequence waits for a clean shutdown before killing.
 pub const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Broadcast channel capacity for console events. A slow consumer simply
@@ -265,13 +263,13 @@ pub struct ServerCommand {
 pub type CommandBuilder =
     Box<dyn Fn(PathBuf, &Installation) -> Result<ServerCommand, ServerProcessError> + Send + Sync>;
 
-/// The default server command: `java -Xmx2G -jar server.jar nogui`, run in
-/// the installation's `server/` directory.
+/// The default server command: `java -Xmx2G -jar server.jar nogui` (with the
+/// installation's memory), run in its `server/` directory.
 pub fn default_command(data_dir: &Path, java: &Path, installation: &Installation) -> ServerCommand {
     ServerCommand {
         program: java.to_path_buf(),
         args: vec![
-            format!("-Xmx{DEFAULT_SERVER_MAX_RAM}"),
+            installation.max_heap_arg(),
             "-jar".to_string(),
             server_files::SERVER_JAR.to_string(),
             "nogui".to_string(),
@@ -286,9 +284,10 @@ pub fn default_command_builder(data_dir: PathBuf) -> CommandBuilder {
     Box::new(move |java, installation| {
         let mut command = default_command(&data_dir, &java, installation);
         if installation.active_loader().is_some() {
-            command.args = loader::server_arguments(&command.cwd).ok_or_else(|| {
-                ServerProcessError::Command("the modded server is not installed".to_string())
-            })?;
+            command.args =
+                loader::server_arguments(&command.cwd, installation).ok_or_else(|| {
+                    ServerProcessError::Command("the modded server is not installed".to_string())
+                })?;
         }
         Ok(command)
     })
@@ -1328,6 +1327,9 @@ mod tests {
         let cmd = default_command(&dir, &java, &inst);
         assert_eq!(cmd.program, java);
         assert_eq!(cmd.args, ["-Xmx2G", "-jar", "server.jar", "nogui"]);
+        let mut more = inst.clone();
+        more.memory_gb = Some(6);
+        assert_eq!(default_command(&dir, &java, &more).args[0], "-Xmx6G");
         assert_eq!(
             cmd.cwd,
             dir.join("installations").join("Cmd").join("server")

@@ -122,9 +122,6 @@ impl From<Loader> for ModLoader {
     }
 }
 
-/// Maximum heap for a modded game or server; mods need more than vanilla.
-pub const MODDED_MAX_RAM: &str = "4G";
-
 const NEOFORGE_URL: &str = "https://maven.neoforged.net/releases/net/neoforged/neoforge";
 const FORGE_URL: &str = "https://maven.minecraftforge.net/net/minecraftforge/forge";
 const FABRIC_URL: &str = "https://meta.fabricmc.net/v2/versions/loader";
@@ -403,13 +400,19 @@ fn installed_build(server_dir: &Path) -> Option<(Loader, String)> {
     Some((Loader::from_id(loader)?, build.to_string()))
 }
 
-/// Java arguments that start the modded server in `server_dir`.
-pub fn server_arguments(server_dir: &Path) -> Option<Vec<String>> {
+/// Java arguments that start `installation`'s modded server in `server_dir`.
+pub fn server_arguments(server_dir: &Path, installation: &Installation) -> Option<Vec<String>> {
     let (loader, build) = installed_build(server_dir)?;
-    let mut args = vec![format!("-Xmx{MODDED_MAX_RAM}")];
-    // After our default, so the user's own -Xmx wins.
+    let mut args = vec![installation.max_heap_arg()];
     if server_dir.join(JVM_ARGS_FILE).is_file() {
-        args.push(format!("@{JVM_ARGS_FILE}"));
+        // Java uses the last -Xmx: the one in the user's file beats our
+        // default, but not the memory chosen in the app.
+        let position = if installation.memory_gb.is_some() {
+            0
+        } else {
+            1
+        };
+        args.insert(position, format!("@{JVM_ARGS_FILE}"));
     }
     args.push(format!("@{}", loader.server_args_file(&build)));
     args.push("nogui".to_string());
@@ -1248,7 +1251,7 @@ esac
                 .unwrap();
             let args = "@libraries/net/minecraftforge/forge/1.20.1-47.4.32/unix_args.txt";
             assert_eq!(
-                server_arguments(&server_dir).unwrap(),
+                server_arguments(&server_dir, &inst).unwrap(),
                 ["-Xmx4G", args, "nogui"]
             );
             let _ = std::fs::remove_dir_all(&dir);
@@ -1300,7 +1303,7 @@ esac
             let inst = neoforge_installation(&dir, Some(VERSION));
             let server_dir = inst.dir(&dir).join("server");
             assert_eq!(installed_server(&server_dir, &inst), None);
-            assert_eq!(server_arguments(&server_dir), None);
+            assert_eq!(server_arguments(&server_dir, &inst), None);
 
             let args = neoforge
                 .ensure_server(&inst, &fake_java(&dir, 0), &server_dir)
@@ -1308,7 +1311,7 @@ esac
                 .unwrap();
             assert_eq!(installed_server(&server_dir, &inst), Some(args));
             assert_eq!(
-                server_arguments(&server_dir).unwrap(),
+                server_arguments(&server_dir, &inst).unwrap(),
                 [
                     "-Xmx4G".to_string(),
                     "@user_jvm_args.txt".to_string(),
@@ -1316,6 +1319,11 @@ esac
                     "nogui".to_string()
                 ]
             );
+
+            let mut more = inst.clone();
+            more.memory_gb = Some(8);
+            let args = server_arguments(&server_dir, &more).unwrap();
+            assert_eq!(args[..2], ["@user_jvm_args.txt", "-Xmx8G"], "last one wins");
 
             let mut other = inst.clone();
             other.loader.as_mut().unwrap().version = Some("21.1.1".into());

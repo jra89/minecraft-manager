@@ -293,6 +293,8 @@ pub struct AppState {
     pub installations_tab_open: bool,
     /// Pending "type the name to confirm" delete dialog, if open.
     pub delete_confirm: Option<crate::ui::installations::DeleteConfirm>,
+    /// The open "Edit installation" dialog, if any.
+    pub installation_edit: Option<crate::ui::installation_edit::InstallationEdit>,
     /// Changes to an installation that save a restore point.
     pub changes: crate::ui::installation_change::InstallationChanges,
     /// The warning that the disk is nearly full.
@@ -486,6 +488,7 @@ impl AppState {
             wizard: None,
             installations_tab_open: false,
             delete_confirm: None,
+            installation_edit: None,
             changes: Default::default(),
             low_disk: Default::default(),
             app_update: Default::default(),
@@ -2631,6 +2634,7 @@ impl AppState {
             }
         }
 
+        self.draw_installation_edit(ctx);
         self.draw_installation_change(ctx);
         self.draw_app_update(ctx);
 

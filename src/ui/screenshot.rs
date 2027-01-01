@@ -334,6 +334,15 @@ mod tests {
                 "Survival World",
             ));
         });
+        shoot(&mut s, "09a_edit_dialog", &|s| {
+            s.delete_confirm = None;
+            let inst = s.selected_installation_obj().unwrap();
+            let mut edit = crate::ui::installation_edit::InstallationEdit::new(inst);
+            edit.automatic = false;
+            edit.memory_gb = 8;
+            s.installation_edit = Some(edit);
+        });
+        s.installation_edit = None;
         let question = |change: Change, needed: u64| {
             let free = Some(7 << 30);
             Some(Question {
