@@ -1,12 +1,13 @@
-//! Updating MC Manager itself: the check at startup, the Settings section
-//! and the dialog that downloads and installs a new version.
+//! Updating MC Manager itself: the check at startup and every hour, the
+//! banner that announces a new version, the Settings section and the dialog
+//! that downloads and installs it.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText, Ui};
 use mc_manager::core::app_update::{
@@ -16,6 +17,9 @@ use mc_manager::core::import::format_bytes;
 
 use crate::app::{AppState, ToastRetry};
 use crate::theme;
+
+/// How often a new version is looked for while the app is open.
+const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 
 type Outcome<T> = Receiver<Result<T, AppUpdateError>>;
 
@@ -75,12 +79,41 @@ impl Phase {
 pub struct AppUpdate {
     phase: Phase,
     dialog_open: bool,
+    /// The user does not want to see the banner until the next start.
+    banner_hidden: bool,
+    /// When a new version was last looked for without being asked; `None`
+    /// before the start and in development builds, which never do.
+    checked: Option<Instant>,
     /// The running executable, looked up at startup: on Linux its path can
     /// no longer be told once the file was replaced.
     exe: Option<PathBuf>,
 }
 
 impl AppUpdate {
+    /// Whether to look for a new version again. Not while one is on offer.
+    fn check_due(&self) -> bool {
+        self.next_check() == Some(Duration::ZERO)
+    }
+
+    /// The time until [`Self::check_due`]; `None` while it never will be.
+    fn next_check(&self) -> Option<Duration> {
+        matches!(self.phase, Phase::Idle | Phase::UpToDate).then_some(())?;
+        Some(CHECK_EVERY.saturating_sub(self.checked?.elapsed()))
+    }
+
+    fn banner(&self) -> Option<String> {
+        let release = self.phase.release()?;
+        if self.banner_hidden || self.dialog_open {
+            return None;
+        }
+        let version = release.version;
+        Some(match self.phase {
+            Phase::Available(_) => format!("MC Manager {version} is available."),
+            Phase::Ready { .. } => format!("MC Manager {version} is ready to be installed."),
+            _ => format!("MC Manager {version} is being installed…"),
+        })
+    }
+
     fn package(&self) -> Option<Package> {
         Package::for_exe(self.exe.as_deref()?)
     }
@@ -117,7 +150,54 @@ impl AppState {
         self.app_update.exe = exe;
         // A development build is not something to replace unasked.
         if !cfg!(debug_assertions) {
+            self.app_update.checked = Some(Instant::now());
             self.check_for_app_update(false);
+        }
+    }
+
+    /// Look for a new version when the last look was an hour ago.
+    fn check_for_app_update_hourly(&mut self, ctx: &egui::Context) {
+        if self.app_update.check_due() {
+            self.app_update.checked = Some(Instant::now());
+            self.check_for_app_update(false);
+        }
+        if let Some(wait) = self.app_update.next_check() {
+            // An idle window draws no frames by itself.
+            ctx.request_repaint_after(wait);
+        }
+    }
+
+    /// Announce a new version at the top of every tab.
+    pub fn draw_app_update_banner(&mut self, ctx: &egui::Context) {
+        let Some(text) = self.app_update.banner() else {
+            return;
+        };
+        let available = matches!(self.app_update.phase, Phase::Available(_));
+        let (mut update, mut show, mut hide) = (false, false, false);
+        egui::TopBottomPanel::top("app_update_banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(theme::adjust_gamma(theme::GRASS, 0.42))
+                    .inner_margin(egui::Margin::symmetric(16.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(text).strong().color(egui::Color32::WHITE));
+                    let button = |label: &str| theme::BlockButton::new(label).size(12.0);
+                    if available {
+                        update = button("Update Now").accent().show(ui).clicked();
+                        show = button("What's New").show(ui).clicked();
+                        hide = button("Later").show(ui).clicked();
+                    } else {
+                        show = button("Show").show(ui).clicked();
+                    }
+                });
+            });
+        self.app_update.banner_hidden |= hide;
+        // The dialog shows the progress, or what must be closed first.
+        self.app_update.dialog_open |= update || show;
+        if update && self.app_update_blocker().is_none() {
+            self.handle_app_update_click(Click::Install);
         }
     }
 
@@ -265,7 +345,8 @@ impl AppState {
             Ok(Some(release)) => {
                 tracing::info!(version = %release.version, "new version available");
                 self.app_update.phase = Phase::Available(release);
-                self.app_update.dialog_open = true;
+                // Nobody asked: the banner is enough.
+                self.app_update.dialog_open |= manual;
             }
             Ok(None) => {
                 self.app_update.phase = Phase::UpToDate;
@@ -273,9 +354,9 @@ impl AppState {
                     self.show_success(format!("MC Manager {CURRENT_VERSION} is up to date"));
                 }
             }
-            // Being offline at startup is nothing to bother the user with.
+            // Being offline is nothing to bother the user with.
             Err(err) if !manual => {
-                tracing::warn!(error = %err, "update check at startup failed");
+                tracing::warn!(error = %err, "automatic update check failed");
             }
             Err(err) => self.fail("check for updates", err, Some(ToastRetry::AppUpdateCheck)),
         }
@@ -284,6 +365,7 @@ impl AppState {
     /// Collect finished jobs and draw the dialog while it is open.
     pub fn draw_app_update(&mut self, ctx: &egui::Context) {
         self.poll_app_update(ctx);
+        self.check_for_app_update_hourly(ctx);
         if self.app_update.phase.is_working() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
@@ -332,6 +414,7 @@ impl AppState {
                 | Phase::Downloading { release, .. }
                 | Phase::Ready { release, .. },
             ) => {
+                self.app_update.banner_hidden = true;
                 self.app_update.phase = Phase::Available(release);
                 self.app_update.dialog_open = false;
             }
@@ -425,7 +508,9 @@ pub fn settings_section(state: &mut AppState, ui: &mut Ui) {
             ),
         };
         ui.label(format!("MC Manager {CURRENT_VERSION}"));
-        ui.label(RichText::new("New versions are looked for each time the app starts.").weak());
+        ui.label(
+            RichText::new("New versions are looked for when the app starts and every hour.").weak(),
+        );
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if update.phase.release().is_some() {
@@ -466,6 +551,10 @@ pub(crate) mod tests {
         state.finish_app_update_check(false, Ok(Some(release)));
     }
 
+    pub fn open_dialog(state: &mut AppState) {
+        state.app_update.dialog_open = true;
+    }
+
     fn state(tag: &str) -> (PathBuf, tokio::runtime::Runtime, AppState) {
         let dir =
             std::env::temp_dir().join(format!("mc-manager-self-{tag}-{}", std::process::id()));
@@ -500,10 +589,33 @@ pub(crate) mod tests {
     fn later_hides_the_offer_but_keeps_it_for_settings() {
         let (dir, _runtime, mut state) = state("later");
         offer(&mut state);
-        assert!(state.app_update.dialog_open);
+        assert!(!state.app_update.dialog_open, "the banner is enough");
+        let banner = state.app_update.banner().unwrap();
+        assert_eq!(banner, "MC Manager 9.0.0 is available.");
+        state.app_update.dialog_open = true;
+        assert_eq!(state.app_update.banner(), None, "not both");
         state.handle_app_update_click(Click::Cancel);
         assert!(!state.app_update.dialog_open);
+        assert_eq!(state.app_update.banner(), None);
         assert_eq!(release(&state).version.to_string(), "9.0.0");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_version_is_looked_for_every_hour_until_one_is_found() {
+        let (dir, _runtime, mut state) = state("hourly");
+        assert!(!state.app_update.check_due(), "never in development");
+        state.app_update.checked = Some(Instant::now());
+        assert!(!state.app_update.check_due());
+        let Some(hour_ago) = Instant::now().checked_sub(CHECK_EVERY) else {
+            return; // The computer was started less than an hour ago.
+        };
+        state.app_update.checked = Some(hour_ago);
+        assert!(state.app_update.check_due());
+        state.finish_app_update_check(false, Ok(None));
+        assert!(state.app_update.check_due());
+        offer(&mut state);
+        assert!(!state.app_update.check_due(), "one is on offer");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

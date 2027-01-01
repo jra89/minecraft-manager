@@ -96,7 +96,7 @@ impl Loader {
     }
 
     /// Whether a mod jar is made for this loader; `None` when unreadable.
-    fn runs_jar(self, jar: &Path, mc_version: &str) -> Option<bool> {
+    pub(super) fn runs_jar(self, jar: &Path, mc_version: &str) -> Option<bool> {
         let jar = std::fs::File::open(jar).ok()?;
         let jar = zip::ZipArchive::new(jar).ok()?;
         let has = |name| jar.index_for_name(name).is_some();

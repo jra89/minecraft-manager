@@ -530,13 +530,17 @@ fn config_backup_row(ui: &mut Ui, meta: &BackupMeta) -> bool {
     delete
 }
 
-enum ShortLivedClick {
+pub(super) enum ShortLivedClick {
     Restore,
     Delete,
 }
 
 /// A short-lived backup's row, marked as such, with Restore and Delete.
-fn short_lived_row(ui: &mut Ui, backup: &ShortLivedBackup, now: i64) -> Option<ShortLivedClick> {
+pub(super) fn short_lived_row(
+    ui: &mut Ui,
+    backup: &ShortLivedBackup,
+    now: i64,
+) -> Option<ShortLivedClick> {
     let mut click = None;
     ui.horizontal(|ui| {
         ui.label(

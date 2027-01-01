@@ -51,6 +51,7 @@ use crate::core::mod_install::{
 };
 use crate::core::mod_update::{self, ModUpdate};
 use crate::core::mojang::MojangClient;
+use crate::core::repair::{self, Problem};
 use crate::core::restore_point::{self, RestorePoint};
 use crate::core::server_files::{self, ServerStatus};
 use crate::core::server_process::{ServerEvent, ServerManager};
@@ -641,6 +642,14 @@ pub enum AppAction {
         #[serde(default)]
         worlds: Option<bool>,
     },
+    /// Look for problems in an installation's mods (read-only).
+    ScanInstallation {
+        #[serde(default)]
+        installation: Option<String>,
+    },
+    /// Repair what [`Self::ScanInstallation`] finds, after saving a restore
+    /// point. Refuses while its server or game is running.
+    RepairInstallation { installation: String },
     /// Switch an installation to another Minecraft version (mods and
     /// packs stay; the new client files download on the next Play).
     /// Refuses while its server or game is running.
@@ -703,6 +712,8 @@ impl AppAction {
             Self::DeleteInstallation { .. } => "delete_installation",
             Self::AddLoader { .. } => "add_loader",
             Self::GoBack { .. } => "go_back",
+            Self::ScanInstallation { .. } => "scan_installation",
+            Self::RepairInstallation { .. } => "repair_installation",
             Self::SetMinecraftVersion { .. } => "set_minecraft_version",
             Self::ListJavaRuntimes => "list_java_runtimes",
             Self::RemoveJavaRuntime { .. } => "remove_java_runtime",
@@ -714,7 +725,9 @@ impl AppAction {
 
     /// The installation this action edits, with the reason recorded on the
     /// short-lived backup saved before it runs. Deleting is not listed:
-    /// [`delete_installation`] moves the whole folder into such a backup.
+    /// [`delete_installation`] moves the whole folder into such a backup. Nor
+    /// is repairing: often there is nothing to do, and otherwise it saves a
+    /// restore point.
     fn edit(&self) -> Option<(String, String)> {
         let (name, what) = match self {
             Self::AddMod {
@@ -773,6 +786,7 @@ impl AppAction {
                 | Self::AddLoader { .. }
                 | Self::GoBack { .. }
                 | Self::UpdateMod { .. }
+                | Self::RepairInstallation { .. }
         )
     }
 
@@ -843,6 +857,12 @@ impl AppAction {
             }
             Self::GoBack { .. } => {
                 "Bring an installation back to a restore point: its mods, their settings, Minecraft version, mod loader and worlds. Restore points are saved before changes that can break it, such as update_mod and add_loader. Use it when the game or server stops working after such a change. The current state becomes a restore point itself, so going back again undoes it."
+            }
+            Self::ScanInstallation { .. } => {
+                "Look for problems in an installation's mods without changing anything: the same mod installed twice, damaged files, listed mods whose file is gone, and files that are not listed. Use it when the game crashes or does not start, or when the user suspects duplicate mods. Defaults to the selected installation."
+            }
+            Self::RepairInstallation { .. } => {
+                "Repair everything scan_installation finds: of a mod installed twice, the file for the installation's mod loader with the newest version is kept and the others are removed. Call scan_installation first and tell the user what would change. A restore point is saved first (see go_back). Refuses while the installation's game or server is running."
             }
             Self::SetMinecraftVersion { .. } => {
                 "Switch an existing installation to another Minecraft version, e.g. when a wanted mod has no files for its current version (search_mods / add_mod tell which versions a mod supports). Mods and resource packs already in it stay but were picked for the old version — update_mod them afterwards. The new version's files download on the next play; an enabled dedicated server gets the new server jar in the background. Going back to an older version can damage worlds played on the newer one — warn the user. Refuses while the installation's game or server is running."
@@ -1036,6 +1056,15 @@ impl AppAction {
                 properties.insert(
                     "worlds".into(),
                     serde_json::json!({"type": "boolean", "description": "Whether the worlds go back too (default true). Set false to keep what was built since."}),
+                );
+                object_schema(properties, &["installation"])
+            }
+            Self::ScanInstallation { .. } => optional_installation_schema(),
+            Self::RepairInstallation { .. } => {
+                let mut properties = serde_json::Map::new();
+                properties.insert(
+                    "installation".into(),
+                    serde_json::json!({"type": "string", "description": "Name of the installation to repair."}),
                 );
                 object_schema(properties, &["installation"])
             }
@@ -1251,6 +1280,10 @@ pub fn all_actions() -> Vec<AppAction> {
             restore_point: None,
             worlds: None,
         },
+        AppAction::ScanInstallation { installation: None },
+        AppAction::RepairInstallation {
+            installation: String::new(),
+        },
         AppAction::SetMinecraftVersion {
             installation: String::new(),
             mc_version: String::new(),
@@ -1393,6 +1426,12 @@ async fn dispatch(state: &mut ActionState, action: AppAction) -> Result<ActionRe
             restore_point,
             worlds,
         } => go_back(state, installation, restore_point, worlds.unwrap_or(true)).await,
+        AppAction::ScanInstallation { installation } => {
+            scan_installation(state, installation).await
+        }
+        AppAction::RepairInstallation { installation } => {
+            repair_installation(state, installation).await
+        }
         AppAction::SetMinecraftVersion {
             installation,
             mc_version,
@@ -3268,6 +3307,73 @@ async fn go_back(
     })
 }
 
+/// The problems of installation `name`, looked for in the background.
+async fn find_problems(state: &ActionState, name: &str) -> Result<Vec<Problem>, ActionError> {
+    let (data_dir, target) = (state.data_dir.clone(), name.to_string());
+    tokio::task::spawn_blocking(move || repair::scan(&data_dir, &target))
+        .await
+        .map_err(|err| ActionError::Message(format!("the scan stopped unexpectedly: {err}")))?
+        .map_err(|err| ActionError::Message(format!("'{name}' could not be scanned: {err}")))
+}
+
+fn no_problems(name: &str) -> ActionResult {
+    ActionResult {
+        summary: format!("No problems found with the mods of '{name}'."),
+        data: None,
+    }
+}
+
+fn describe_all(problems: &[Problem]) -> Vec<String> {
+    problems.iter().map(Problem::describe).collect()
+}
+
+async fn scan_installation(
+    state: &ActionState,
+    installation: Option<String>,
+) -> Result<ActionResult, ActionError> {
+    let name = resolve_installation(state, installation)?;
+    let problems = find_problems(state, &name).await?;
+    if problems.is_empty() {
+        return Ok(no_problems(&name));
+    }
+    let found = describe_all(&problems);
+    Ok(ActionResult {
+        summary: format!(
+            "Found {} problem(s) in '{name}'; nothing was changed yet. repair_installation would \
+             do this. {}.",
+            found.len(),
+            found.join(". ")
+        ),
+        data: Some(serde_json::json!({ "installation": name, "problems": found })),
+    })
+}
+
+async fn repair_installation(
+    state: &ActionState,
+    name: String,
+) -> Result<ActionResult, ActionError> {
+    let name = name.trim().to_string();
+    ensure_idle(state, &name)?;
+    let problems = find_problems(state, &name).await?;
+    if problems.is_empty() {
+        return Ok(no_problems(&name));
+    }
+    let (data_dir, target) = (state.data_dir.clone(), name.clone());
+    let repaired = tokio::task::spawn_blocking(move || repair::apply(&data_dir, &target, problems))
+        .await
+        .map_err(|err| ActionError::Message(format!("the task stopped unexpectedly: {err}")))?
+        .map_err(|err| ActionError::Message(format!("'{name}': {}", err.explain())))?;
+    state.request_auto_backup(&name);
+    Ok(ActionResult {
+        summary: repaired.summary(&name),
+        data: Some(serde_json::json!({
+            "installation": name,
+            "repaired": describe_all(&repaired.problems),
+            "restorePoint": repaired.restore_point.id,
+        })),
+    })
+}
+
 async fn add_loader(
     state: &mut ActionState,
     name: String,
@@ -4993,6 +5099,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_saves_a_restore_point_and_keeps_the_newer_duplicate() {
+        let dir = temp_data_dir();
+        let (catalog, files) = test_catalog();
+        let mut state = test_state(dir.clone(), catalog, Arc::new(FakeFetcher::new(files)));
+        let inst = installation::create_installation(&dir, "Test", "1.21.1", false).unwrap();
+        let mods = inst.dir(&dir).join("mods");
+        for version in ["1.0", "1.1"] {
+            let file = std::fs::File::create(mods.join(format!("dungeon-{version}.jar"))).unwrap();
+            let mut jar = zip::ZipWriter::new(file);
+            jar.start_file(
+                "META-INF/neoforge.mods.toml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            let toml = format!("[[mods]]\nmodId=\"dungeon\"\nversion=\"{version}\"\n");
+            std::io::Write::write_all(&mut jar, toml.as_bytes()).unwrap();
+            jar.finish().unwrap();
+        }
+        let act =
+            |name: &str| AppAction::from_tool_call(name, r#"{"installation":"Test"}"#).unwrap();
+        let (scan, repair) = (act("scan_installation"), act("repair_installation"));
+        assert!(!scan.needs_confirmation() && repair.needs_confirmation());
+
+        let found = execute(&mut state, scan.clone()).await.unwrap().summary;
+        assert!(found.contains("remove dungeon-1.0.jar"), "{found}");
+        assert!(mods.join("dungeon-1.0.jar").is_file(), "only looked");
+        let prompt = crate::llm::chat::confirm_summary(&repair, &state);
+        assert!(prompt.contains("remove dungeon-1.0.jar"), "{prompt}");
+
+        state.play_active = Some("Test".into());
+        let err = execute(&mut state, repair.clone()).await.unwrap_err();
+        assert!(err.to_string().contains("game is still running"), "{err}");
+        state.play_active = None;
+
+        execute(&mut state, repair.clone()).await.unwrap();
+        assert!(!mods.join("dungeon-1.0.jar").exists());
+        assert!(mods.join("dungeon-1.1.jar").is_file());
+        assert_eq!(restore_point::list(&dir, "Test").unwrap().len(), 1);
+
+        let again = execute(&mut state, repair).await.unwrap().summary;
+        assert!(again.starts_with("No problems found"), "{again}");
+        assert_eq!(restore_point::list(&dir, "Test").unwrap().len(), 1);
+        cleanup(&dir);
+    }
+
+    #[tokio::test]
     async fn created_installations_only_get_mods_for_their_loader() {
         let dir = temp_data_dir();
         let (mut state, _) = test_state_with_loaders(&dir);
@@ -5792,7 +5944,7 @@ mod tests {
     #[test]
     fn tool_schemas_cover_every_action() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 26);
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, action_names());
         for tool in &tools {
@@ -5831,7 +5983,7 @@ mod tests {
                 .iter()
                 .filter(|a| a.needs_confirmation())
                 .count(),
-            4
+            5
         );
     }
 

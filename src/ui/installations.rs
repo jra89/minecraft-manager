@@ -13,7 +13,7 @@ use mc_manager::core::mod_update::ModUpdate;
 use mc_manager::core::mojang;
 use mc_manager::model::Installation;
 
-use super::installation_change::draw_restore_points;
+use super::installation_change::Change;
 use crate::app::{AppState, ClientStatus};
 use crate::theme;
 
@@ -627,16 +627,25 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
             if open_clicked {
                 state.open_installation_folder(&inst.name);
             }
-            let back_up = theme::BlockButton::new("Back Up")
-                .enabled(state.backups_in_flight == 0)
-                .show(ui);
-            let back_up_clicked = back_up.clicked();
-            back_up.on_hover_text(
-                "Back up this installation's configuration (manifest + config files) now",
-            );
-            if back_up_clicked {
-                state.request_manual_backup(&inst.name);
+            let idle = !state.changes.is_running();
+            let button = |label: &str| theme::BlockButton::new(label).enabled(idle);
+            let back_up = button("Back Up").show(ui);
+            if back_up.clicked() {
+                state.ask_installation_change(&inst.name, Change::Save);
             }
+            back_up.on_hover_text("Save the mods, their settings and all worlds as they are now");
+            let restore = button("Restore Backup").show(ui);
+            if restore.clicked() {
+                state.open_restore_window(&inst.name);
+            }
+            restore.on_hover_text("Go back to an earlier state of this installation");
+            let repair = button("Scan & Repair").show(ui);
+            if repair.clicked() {
+                state.scan_for_repair(&inst.name);
+            }
+            repair.on_hover_text(
+                "Look for mods installed twice, damaged files and the like. You decide whether to repair them.",
+            );
             let delete = theme::BlockButton::new("Delete").danger().show(ui);
             let delete_clicked = delete.clicked();
             delete.on_hover_text("Delete this installation (asks for confirmation)");
@@ -806,8 +815,6 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
         }
         ui.add_space(4.0);
 
-        draw_restore_points(state, ui, inst);
-        let has_restore_points = !state.restore_points(&inst.name).is_empty();
 
         // ---- Client (Play) status: process state + recent output ----------
         if let Some(session) = state
@@ -864,8 +871,8 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
                     .color(color),
             );
             let crashed = matches!(session.status, ClientStatus::Exited(Some(code)) if code != 0);
-            if crashed && has_restore_points {
-                ui.label("If this started after a change, use Go back under Restore points.");
+            if crashed {
+                ui.label("If this started after a change, use Restore Backup above. Scan & Repair finds mods that are installed twice.");
             }
             let mut tail: Vec<&String> = state.client_output.iter().rev().take(6).collect();
             tail.reverse();

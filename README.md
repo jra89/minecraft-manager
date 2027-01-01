@@ -29,6 +29,19 @@ Talk to a local LLM in the Chat tab that can do all of it for you.
    much RAM the game and its dedicated server may each use. The default is
    2 GB, or 4 GB with a mod loader; large mod packs often need 6 to 8 GB.
 
+### When something breaks
+
+- *Installations -> Scan & Repair* looks for mods that are installed twice,
+  damaged files and files that are not listed. It shows what it would do and
+  saves a restore point first. Of a duplicate, the newest version for your mod
+  loader stays. You can also ask the assistant in the Chat tab to do it.
+- *Installations -> Back Up* saves the mods, their settings and all worlds;
+  *Restore Backup* goes back to that, or to what was saved before an update, a
+  repair or a change by the assistant.
+
+MC Manager looks for a new version of itself when it starts and every hour, and
+shows a banner when there is one.
+
 ### Worlds you played with your Minecraft account
 
 MC Manager does not log in, so it makes up a player for each installation. In

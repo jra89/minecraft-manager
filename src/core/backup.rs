@@ -614,16 +614,7 @@ pub struct BackupEvent {
     pub outcome: Result<Option<String>, String>,
 }
 
-/// What a user-initiated (manual) backup covers.
-#[derive(Debug, Clone)]
-pub enum ManualBackupTarget {
-    /// One installation.
-    One(String),
-    /// Every installation.
-    All,
-}
-
-/// Run a user-initiated backup in the background (fire-and-forget).
+/// Back up every installation in the background, as the user asked (fire-and-forget).
 ///
 /// The task never blocks its caller; its outcome is a `tracing` log line
 /// plus a [`BackupEvent`] (when `events` is given) that the UI turns into
@@ -632,34 +623,24 @@ pub enum ManualBackupTarget {
 pub fn spawn_manual_backup(
     runtime: &tokio::runtime::Handle,
     data_dir: PathBuf,
-    target: ManualBackupTarget,
     events: Option<std::sync::mpsc::Sender<BackupEvent>>,
 ) {
-    let installation_label = match &target {
-        ManualBackupTarget::One(name) => name.clone(),
-        ManualBackupTarget::All => "(all)".to_string(),
-    };
+    let installation_label = "(all)".to_string();
     runtime.spawn_blocking(move || {
-        let outcome = match &target {
-            ManualBackupTarget::One(name) => backup_installation(&data_dir, name)
-                .map(|info| Some(info.summary()))
-                .map_err(|err| err.to_string()),
-            ManualBackupTarget::All => backup_all(&data_dir)
-                .map(|infos| {
-                    if infos.is_empty() {
-                        Some("No installations to back up.".to_string())
-                    } else {
-                        let files: usize = infos.iter().map(|i| i.files.len()).sum();
-                        Some(format!(
-                            "Backed up {} installation{} ({} files) to data/backups/.",
-                            infos.len(),
-                            if infos.len() == 1 { "" } else { "s" },
-                            files
-                        ))
-                    }
-                })
-                .map_err(|err| err.to_string()),
-        };
+        let outcome = backup_all(&data_dir)
+            .map(|infos| {
+                if infos.is_empty() {
+                    return Some("No installations to back up.".to_string());
+                }
+                let files: usize = infos.iter().map(|i| i.files.len()).sum();
+                Some(format!(
+                    "Backed up {} installation{} ({} files) to data/backups/.",
+                    infos.len(),
+                    if infos.len() == 1 { "" } else { "s" },
+                    files
+                ))
+            })
+            .map_err(|err| err.to_string());
         match &outcome {
             Ok(msg) => tracing::info!(
                 installation = %installation_label,

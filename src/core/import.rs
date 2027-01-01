@@ -247,6 +247,20 @@ pub struct DetectedMod {
     pub mc_hint: Option<String>,
 }
 
+impl DetectedMod {
+    /// The manifest entry for it.
+    pub(super) fn entry(&self, added_at: i64) -> ModEntry {
+        ModEntry {
+            source: self.source.clone(),
+            project_name: self.name.clone(),
+            version_number: self.version.clone().unwrap_or_default(),
+            file: self.file.clone(),
+            dependencies: Vec::new(),
+            added_at,
+        }
+    }
+}
+
 /// A resource pack found in `resourcepacks/`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DetectedPack {
@@ -558,7 +572,12 @@ pub fn scan_folder(path: &Path) -> Result<ImportScan, ImportError> {
     }
 
     // Mods.
-    let mods = scan_mods(&game_dir.join("mods"), &meta.mod_sources, &mut skipped);
+    let mods = scan_mods(
+        &game_dir.join("mods"),
+        &meta.mod_sources,
+        None,
+        &mut skipped,
+    );
     if loader.is_none()
         || loader
             .as_ref()
@@ -1687,9 +1706,11 @@ fn log_version(dir: &Path) -> Option<String> {
 
 // -- mods ----------------------------------------------------------------------
 
-fn scan_mods(
+/// The mods in `mods_dir`; jars for several loaders are read as `prefer`.
+pub(super) fn scan_mods(
     mods_dir: &Path,
     sources: &HashMap<String, (ModSource, Option<String>, Option<String>)>,
+    prefer: Option<LoaderKind>,
     skipped: &mut Vec<String>,
 ) -> Vec<DetectedMod> {
     let mut mods = Vec::new();
@@ -1707,7 +1728,7 @@ fn scan_mods(
         if !(lower.ends_with(".jar") || lower.ends_with(".zip")) {
             continue;
         }
-        let meta = read_mod_metadata(&path);
+        let meta = read_mod_metadata(&path, prefer);
         let known = sources.get(&file);
         let name = meta
             .name
@@ -1775,7 +1796,12 @@ fn clean(value: Option<&str>) -> Option<String> {
         .filter(|v| !v.is_empty() && !v.contains("${"))
 }
 
-fn read_mod_metadata(path: &Path) -> ModMetadata {
+/// Reads a small text file out of a jar.
+type ReadEntry<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+/// What a mod jar says about itself. A jar for several loaders has a
+/// description for each; the one for `prefer` is read first.
+fn read_mod_metadata(path: &Path, prefer: Option<LoaderKind>) -> ModMetadata {
     let Ok(file) = fs::File::open(path) else {
         return ModMetadata::default();
     };
@@ -1788,49 +1814,59 @@ fn read_mod_metadata(path: &Path) -> ModMetadata {
         entry.take(1024 * 1024).read_to_end(&mut buf).ok()?;
         Some(String::from_utf8_lossy(&buf).into_owned())
     };
+    type Reader = fn(&mut ReadEntry) -> Option<ModMetadata>;
+    let mut readers: [Reader; 4] = [
+        fabric_metadata,
+        quilt_metadata,
+        forge_metadata,
+        old_forge_metadata,
+    ];
+    if matches!(prefer, Some(LoaderKind::Forge | LoaderKind::NeoForge)) {
+        readers.rotate_left(2);
+    }
+    let found = readers.iter().find_map(|reader| reader(&mut read));
+    found.unwrap_or_default()
+}
 
-    if let Some(text) = read("fabric.mod.json") {
-        // Some mods put raw newlines in strings; strip control chars.
-        let text: String = text
-            .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        if let Ok(json) = serde_json::from_str::<Value>(&text) {
-            let depends = &json["depends"]["minecraft"];
-            let range = depends.as_str().map(String::from).or_else(|| {
-                depends
-                    .as_array()
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                    .map(String::from)
-            });
-            return ModMetadata {
-                id: clean(json["id"].as_str()),
-                name: clean(json["name"].as_str()),
-                version: clean(json["version"].as_str()),
-                loader: Some(LoaderKind::Fabric),
-                mc_hint: range.as_deref().and_then(version_in_range),
-            };
-        }
-    }
-    if let Some(text) = read("quilt.mod.json") {
-        if let Ok(json) = serde_json::from_str::<Value>(&text) {
-            return ModMetadata {
-                id: clean(json.pointer("/quilt_loader/id").and_then(|v| v.as_str())),
-                name: clean(
-                    json.pointer("/quilt_loader/metadata/name")
-                        .and_then(|v| v.as_str()),
-                ),
-                version: clean(
-                    json.pointer("/quilt_loader/version")
-                        .and_then(|v| v.as_str()),
-                ),
-                loader: Some(LoaderKind::Quilt),
-                mc_hint: None,
-            };
-        }
-    }
-    let manifest_version = |read: &mut dyn FnMut(&str) -> Option<String>| {
+fn fabric_metadata(read: &mut ReadEntry) -> Option<ModMetadata> {
+    // Some mods put raw newlines in strings; strip control chars.
+    let text: String = read("fabric.mod.json")?
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let json = serde_json::from_str::<Value>(&text).ok()?;
+    let depends = &json["depends"]["minecraft"];
+    let range = depends.as_str().map(String::from).or_else(|| {
+        depends
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .map(String::from)
+    });
+    Some(ModMetadata {
+        id: clean(json["id"].as_str()),
+        name: clean(json["name"].as_str()),
+        version: clean(json["version"].as_str()),
+        loader: Some(LoaderKind::Fabric),
+        mc_hint: range.as_deref().and_then(version_in_range),
+    })
+}
+
+fn quilt_metadata(read: &mut ReadEntry) -> Option<ModMetadata> {
+    let json = serde_json::from_str::<Value>(&read("quilt.mod.json")?).ok()?;
+    let text = |pointer: &str| clean(json.pointer(pointer).and_then(|v| v.as_str()));
+    Some(ModMetadata {
+        id: text("/quilt_loader/id"),
+        name: text("/quilt_loader/metadata/name"),
+        version: text("/quilt_loader/version"),
+        loader: Some(LoaderKind::Quilt),
+        mc_hint: None,
+    })
+}
+
+/// NeoForge, and Forge since Minecraft 1.13.
+fn forge_metadata(read: &mut ReadEntry) -> Option<ModMetadata> {
+    let manifest_version = |read: &mut ReadEntry| {
         read("META-INF/MANIFEST.MF").and_then(|mf| {
             mf.lines()
                 .find_map(|l| l.strip_prefix("Implementation-Version:"))
@@ -1880,27 +1916,28 @@ fn read_mod_metadata(path: &Path) -> ModMetadata {
             meta.version = clean(get("version").as_deref());
         }
         if meta.version.is_none() {
-            meta.version = manifest_version(&mut read);
+            meta.version = manifest_version(read);
         }
-        return meta;
+        return Some(meta);
     }
-    if let Some(text) = read("mcmod.info") {
-        if let Ok(json) = serde_json::from_str::<Value>(&text) {
-            let first = json
-                .as_array()
-                .and_then(|a| a.first().cloned())
-                .or_else(|| json["modList"].as_array().and_then(|a| a.first().cloned()))
-                .unwrap_or(Value::Null);
-            return ModMetadata {
-                id: clean(first["modid"].as_str()),
-                name: clean(first["name"].as_str()),
-                version: clean(first["version"].as_str()),
-                loader: Some(LoaderKind::Forge),
-                mc_hint: clean(first["mcversion"].as_str()),
-            };
-        }
-    }
-    ModMetadata::default()
+    None
+}
+
+/// Forge until Minecraft 1.12.
+fn old_forge_metadata(read: &mut ReadEntry) -> Option<ModMetadata> {
+    let json = serde_json::from_str::<Value>(&read("mcmod.info")?).ok()?;
+    let first = json
+        .as_array()
+        .and_then(|a| a.first().cloned())
+        .or_else(|| json["modList"].as_array().and_then(|a| a.first().cloned()))
+        .unwrap_or(Value::Null);
+    Some(ModMetadata {
+        id: clean(first["modid"].as_str()),
+        name: clean(first["name"].as_str()),
+        version: clean(first["version"].as_str()),
+        loader: Some(LoaderKind::Forge),
+        mc_hint: clean(first["mcversion"].as_str()),
+    })
 }
 
 // -- small parsers ---------------------------------------------------------------
@@ -2176,14 +2213,7 @@ pub fn copy_into(
         .iter()
         .filter(|m| included_file(ImportCategory::Mods, &m.file))
     {
-        inst.mods.push(ModEntry {
-            source: m.source.clone(),
-            project_name: m.name.clone(),
-            version_number: m.version.clone().unwrap_or_default(),
-            file: m.file.clone(),
-            dependencies: Vec::new(),
-            added_at: now,
-        });
+        inst.mods.push(m.entry(now));
     }
     for p in scan
         .resource_packs
@@ -2270,7 +2300,7 @@ pub fn format_bytes(bytes: u64) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::io::Write;
     use std::sync::atomic::AtomicU64;
@@ -2290,7 +2320,7 @@ mod tests {
         fs::write(path, text).unwrap();
     }
 
-    fn write_jar(path: &Path, entries: &[(&str, &str)]) {
+    pub(in crate::core) fn write_jar(path: &Path, entries: &[(&str, &str)]) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         let file = fs::File::create(path).unwrap();
         let mut zip = zip::ZipWriter::new(file);

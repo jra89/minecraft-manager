@@ -22,6 +22,7 @@
 //! - [`mod_update`]: updates mods together with the mods they need.
 //! - [`maven`]: readers for Maven version lists and poms.
 //! - [`players`]: finds who played an installation's worlds before.
+//! - [`repair`]: finds and repairs duplicate, damaged and unlisted mod files.
 //! - [`restore_point`]: copies of an installation's mods, settings and worlds
 //!   to go back to when a change breaks it.
 //! - [`short_lived`]: whole-installation copies saved before the chat
@@ -46,6 +47,7 @@ pub mod mod_install;
 pub mod mod_update;
 pub mod mojang;
 pub mod players;
+pub mod repair;
 pub mod restore_point;
 pub mod server_files;
 pub mod server_process;

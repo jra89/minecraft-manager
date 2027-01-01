@@ -40,6 +40,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::disk_space;
 use crate::core::import::format_bytes;
 use crate::core::loader::Loader;
+use crate::core::repair::{self, Problem};
 use crate::core::short_lived;
 use crate::llm::client::{LlmClient, Message, Tool};
 use crate::llm::local::{self, LocalLlm, LocalLlmError};
@@ -318,14 +319,15 @@ pub fn system_prompt(state: &ActionState) -> String {
          Rules:\n\
          - Use the provided tools to act in the app. Never claim something changed without calling a tool.\n\
          - After acting, report the result in one short sentence.\n\
-         - Before you change or delete an installation, the app saves a short-lived backup of it, kept for a week; the user can restore it from Settings > Backups.\n\
-         - Ask the user in plain text before risky actions. The app shows a confirmation prompt for delete_installation, add_loader, update_mod and go_back, so call those tools only when the user has already agreed. Never update mods on your own.\n\
+         - Before you change or delete an installation, the app saves a short-lived backup of it, kept for a week; the user can restore it with Restore Backup on the Installations tab.\n\
+         - Ask the user in plain text before risky actions. The app shows a confirmation prompt for delete_installation, add_loader, update_mod, repair_installation and go_back, so call those tools only when the user has already agreed. Never update mods on your own.\n\
          - If you cannot use the tools, you may instead reply with a single fenced JSON block:\n\
            ```json\n\
            {{\"action\": \"<action name>\", \"args\": {{...}}}}\n\
            ```\n\
            where <action name> is one of the tool names and args uses the same parameter fields. At most one such block per reply.\n\
          - Mods only run with a mod loader (NeoForge, Forge or Fabric), and only with the one they are made for. create_installation picks it. If the user wants mods in an installation without one, offer add_loader.\n\
+         - If the game crashes or does not start, or mods are installed twice, call scan_installation, tell the user what it found and offer repair_installation. It saves a restore point first; go_back undoes it.\n\
          - When an action fails because something must be chosen (a Minecraft version, a mod loader, which mods to keep), explain the options in a sentence and ask the user which they want. If the user asked you to choose, pick the option that keeps the most of what they asked for and try again.\n\
          - Keep replies short and in plain text.\n",
     ));
@@ -367,6 +369,21 @@ pub fn confirm_summary(action: &AppAction, state: &ActionState) -> String {
             "update {mod_name} in '{installation}' to {}, with the mods it needs (a restore point is saved first)",
             version.as_deref().unwrap_or("the newest version")
         ),
+        AppAction::RepairInstallation { installation } => {
+            match repair::scan(&state.data_dir, installation.trim()) {
+                Ok(problems) if problems.is_empty() => {
+                    format!("repair '{installation}' (no problems were found)")
+                }
+                Ok(problems) => {
+                    let found: Vec<String> = problems.iter().map(Problem::describe).collect();
+                    format!(
+                        "repair '{installation}' (a restore point is saved first): {}",
+                        found.join("; ")
+                    )
+                }
+                Err(err) => format!("repair '{installation}' ({err})"),
+            }
+        }
         AppAction::GoBack {
             installation,
             restore_point,
@@ -1325,6 +1342,7 @@ mod tests {
         assert!(prompt.contains("Use the provided tools to act"), "{prompt}");
         assert!(prompt.contains("one short sentence"), "{prompt}");
         assert!(prompt.contains("go_back"), "{prompt}");
+        assert!(prompt.contains("scan_installation"), "{prompt}");
         // The JSON fallback instruction.
         assert!(
             prompt.contains("{\"action\": \"<action name>\", \"args\": {...}}"),

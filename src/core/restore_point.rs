@@ -219,6 +219,20 @@ pub fn restore(
     restore_locked(data_dir, name, id, with_worlds)
 }
 
+/// Undo a half-finished change with the restore point saved for it. Neither
+/// that nor the half-finished state is of use afterwards, so both are deleted.
+/// The caller holds the [`InstallationLock`].
+pub(super) fn roll_back(
+    data_dir: &Path,
+    name: &str,
+    point: &RestorePoint,
+) -> Result<(), RestoreError> {
+    let restored = restore_locked(data_dir, name, &point.id, false)?;
+    remove_leftover(&restored.previous.dir);
+    remove_leftover(&point.dir);
+    Ok(())
+}
+
 /// [`restore`] for callers that hold the [`InstallationLock`].
 /// Does not check the disk space: undoing a failed update must be tried even
 /// when little is left.

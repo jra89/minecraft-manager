@@ -14,12 +14,14 @@ use mc_manager::core::mod_install::{
     add_mod_with_downloader, HttpModDownloader, ModDownloader, RealLatestVersionSource,
 };
 use mc_manager::core::mod_update::{self, ModUpdate, UpdatePlan};
-use mc_manager::core::restore_point::{self, RestorePoint};
+use mc_manager::core::repair::{self, Problem};
+use mc_manager::core::restore_point::{self, InstallationLock, RestorePoint};
 use mc_manager::core::server_files::{self, ServerStatus};
 use mc_manager::model::installation::Installation;
 use mc_manager::mods::catalog::{Catalog, CatalogVersionFile};
 
-use super::installations::{format_unix_seconds, section_heading};
+use super::installations::{format_unix_seconds, plural, section_heading};
+use super::settings::{short_lived_row, ShortLivedClick};
 use crate::app::AppState;
 use crate::theme;
 use crate::ui::modbrowser::BrowserMode;
@@ -29,8 +31,14 @@ use crate::ui::modbrowser::BrowserMode;
 pub enum Change {
     AddLoader(Loader),
     Update(UpdatePlan),
-    GoBack { point: RestorePoint, worlds: bool },
+    GoBack {
+        point: RestorePoint,
+        worlds: bool,
+    },
     DeletePoint(RestorePoint),
+    /// Save a restore point now.
+    Save,
+    Repair(Vec<Problem>),
 }
 
 impl Change {
@@ -40,6 +48,8 @@ impl Change {
             Self::Update(_) => "Update mods",
             Self::GoBack { .. } => "Go back",
             Self::DeletePoint(_) => "Delete restore point",
+            Self::Save => "Back up",
+            Self::Repair(_) => "Scan & Repair",
         }
     }
 
@@ -50,6 +60,8 @@ impl Change {
             Self::Update(_) => "updating mods",
             Self::GoBack { .. } => "going back",
             Self::DeletePoint(_) => "deleting a restore point",
+            Self::Save => "backing it up",
+            Self::Repair(_) => "repairing it",
         }
     }
 
@@ -59,6 +71,8 @@ impl Change {
             Self::Update(_) => theme::BlockButton::new("Back Up & Update").accent(),
             Self::GoBack { .. } => theme::BlockButton::new("Go Back").accent(),
             Self::DeletePoint(_) => theme::BlockButton::new("Delete").danger(),
+            Self::Save => theme::BlockButton::new("Back Up").accent(),
+            Self::Repair(_) => theme::BlockButton::new("Back Up & Repair").accent(),
         }
     }
 
@@ -117,6 +131,30 @@ impl Change {
                 ui.label(describe(point));
                 ui.label(weak("Its worlds and mods are deleted for good."));
             }
+            Self::Save => {
+                ui.label(strong(format!("Back up \"{name}\"?")));
+                ui.label(weak(
+                    "Saves a restore point with its mods, their settings and all worlds. \
+                     Restore Backup brings them back.",
+                ));
+            }
+            Self::Repair(problems) => {
+                ui.label(strong(format!(
+                    "Found {} in \"{name}\"",
+                    plural(problems.len(), "problem")
+                )));
+                egui::ScrollArea::vertical()
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for problem in problems {
+                            ui.label(format!("• {}", problem.describe()));
+                        }
+                    });
+                ui.label(weak(
+                    "A restore point with the current mods, their settings and all worlds is \
+                     saved first, so you can go back.",
+                ));
+            }
         }
     }
 }
@@ -138,6 +176,8 @@ impl Space {
             Change::Update(plan) => mod_update::space_needed(data_dir, name, plan)?,
             Change::GoBack { point, .. } => point.size,
             Change::DeletePoint(_) => 0,
+            Change::Save => restore_point::next_size(data_dir, name)?,
+            Change::Repair(_) => repair::space_needed(data_dir, name)?,
         };
         let free = disk_space::free(data_dir);
         Ok(Self { needed, free })
@@ -195,6 +235,8 @@ impl Question {
 enum Finished {
     /// The installation changed.
     Changed(String),
+    /// There was nothing to do.
+    Unchanged(String),
     /// Nothing changed yet; the user decides.
     Ask(Change, Space),
 }
@@ -214,6 +256,8 @@ pub struct InstallationChanges {
     running: Option<Running>,
     /// The restore points last listed, and for which installation.
     points: Option<(String, Vec<RestorePoint>)>,
+    /// The installation the "Restore backup" window is open for.
+    pub restore_open: Option<String>,
 }
 
 impl InstallationChanges {
@@ -275,6 +319,7 @@ impl AppState {
         if self.changes.running.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
+        self.draw_restore_window(ctx);
         let Some(mut question) = self.changes.confirm.take() else {
             return;
         };
@@ -362,7 +407,48 @@ impl AppState {
                     .await
                 });
             }
+            Change::Save => {
+                self.run_installation_change(name, change.gerund(), "backing up…", async move {
+                    blocking(move || {
+                        let lock = InstallationLock::acquire(&data_dir, &target);
+                        let _lock = lock.ok_or("it is being changed already")?;
+                        restore_point::create(&data_dir, &target, "Backed up by you")
+                            .map(|_| Finished::Changed(format!("Backed up \"{target}\"")))
+                            .map_err(|err| err.to_string())
+                    })
+                    .await
+                });
+            }
+            Change::Repair(problems) => {
+                let problems = problems.clone();
+                self.run_installation_change(name, change.gerund(), "repairing…", async move {
+                    blocking(move || {
+                        repair::apply(&data_dir, &target, problems)
+                            .map(|repaired| Finished::Changed(repaired.summary(&target)))
+                            .map_err(|err| err.explain())
+                    })
+                    .await
+                });
+            }
         }
+    }
+
+    /// Look for problems, then ask the user whether to repair them.
+    pub fn scan_for_repair(&mut self, name: &str) {
+        let (data_dir, target) = (self.data_dir.clone(), name.to_string());
+        let job = blocking(move || {
+            let problems = repair::scan(&data_dir, &target).map_err(|err| err.to_string())?;
+            if problems.is_empty() {
+                let text = format!("No problems found with the mods of \"{target}\"");
+                return Ok(Finished::Unchanged(text));
+            }
+            let change = Change::Repair(problems);
+            let space = Space::measure(&data_dir, &target, &change);
+            space
+                .map(|space| Finished::Ask(change, space))
+                .map_err(|err| err.to_string())
+        });
+        self.run_installation_change(name.to_string(), "scanning it", "scanning mods…", job);
     }
 
     /// Measure the disk space `change` takes, then ask the user.
@@ -488,6 +574,10 @@ impl AppState {
                 });
                 return;
             }
+            Ok(Finished::Unchanged(text)) => {
+                self.show_success(text);
+                return;
+            }
             Ok(Finished::Changed(summary)) => Ok(summary),
             Err(err) => Err(err),
         };
@@ -548,22 +638,61 @@ async fn blocking(job: impl FnOnce() -> Outcome + Send + 'static) -> Outcome {
     done.unwrap_or_else(|err| Err(format!("the task stopped unexpectedly: {err}")))
 }
 
-/// The installation page's list of restore points. Hidden while empty.
-pub fn draw_restore_points(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
-    let points = state.restore_points(&inst.name);
-    if points.is_empty() {
-        return;
+impl AppState {
+    /// Open the window with everything installation `name` can go back to.
+    pub fn open_restore_window(&mut self, name: &str) {
+        self.refresh_backups();
+        self.changes.forget_points();
+        self.changes.restore_open = Some(name.to_string());
     }
-    let idle = state.changes.running.is_none();
+
+    fn draw_restore_window(&mut self, ctx: &egui::Context) {
+        let Some(name) = self.changes.restore_open.clone() else {
+            return;
+        };
+        let mut open = true;
+        egui::Window::new(RichText::new("Restore backup").font(theme::title_bold_font(14.0)))
+            .id(egui::Id::new("restore_backup"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(620.0)
+            .default_pos(ctx.screen_rect().center() - egui::vec2(310.0, 200.0))
+            .show(ctx, |ui| {
+                let title = format!("Bring \"{name}\" back to an earlier state");
+                ui.label(RichText::new(title).strong().size(15.0));
+                let weak = "The current state is kept too, so you can undo it.";
+                ui.label(RichText::new(weak).weak());
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(320.0)
+                    .show(ui, |ui| {
+                        draw_restore_points(self, ui, &name);
+                        draw_short_lived(self, ui, &name);
+                    });
+            });
+        // A choice opens the confirmation instead.
+        let gone = !self.installations.iter().any(|inst| inst.name == name);
+        if !open || gone || self.changes.running.is_some() {
+            self.changes.restore_open = None;
+        }
+    }
+}
+
+fn draw_restore_points(state: &mut AppState, ui: &mut Ui, name: &str) {
+    let points = state.restore_points(name);
     section_heading(ui, &format!("Restore points ({})", points.len()));
+    if points.is_empty() {
+        let text = "None yet. Back Up saves one, and so do repairs and mod updates.";
+        ui.label(RichText::new(text).weak());
+    }
     for point in points {
         ui.horizontal(|ui| {
-            ui.add_space(8.0);
             ui.label(describe(&point));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let button = |label| theme::BlockButton::new(label).size(12.0).enabled(idle);
+                let button = |label| theme::BlockButton::new(label).size(12.0);
                 let delete = button("Delete").danger().show(ui).clicked();
-                let back = button("Go back…").show(ui).clicked();
+                let back = button("Restore…").show(ui).clicked();
                 let change = if back {
                     let worlds = point.worlds > 0;
                     Change::GoBack { point, worlds }
@@ -572,11 +701,38 @@ pub fn draw_restore_points(state: &mut AppState, ui: &mut Ui, inst: &Installatio
                 } else {
                     return;
                 };
-                state.ask_installation_change(&inst.name, change);
+                state.ask_installation_change(name, change);
             });
         });
     }
-    ui.add_space(4.0);
+    ui.add_space(8.0);
+}
+
+/// The whole copies the assistant saved. Hidden while there are none.
+fn draw_short_lived(state: &mut AppState, ui: &mut Ui, name: &str) {
+    let backups = state.short_lived_list.iter();
+    let backups: Vec<_> = backups
+        .filter(|b| b.installation == name)
+        .cloned()
+        .collect();
+    if backups.is_empty() {
+        return;
+    }
+    section_heading(
+        ui,
+        &format!("Saved before the assistant's changes ({})", backups.len()),
+    );
+    let now = mc_manager::model::installation::now_secs();
+    for backup in backups {
+        match short_lived_row(ui, &backup, now) {
+            Some(ShortLivedClick::Restore) => {
+                state.changes.restore_open = None;
+                state.restore_short_lived(name.to_string(), backup.id);
+            }
+            Some(ShortLivedClick::Delete) => state.delete_short_lived(name.to_string(), backup.id),
+            None => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -634,6 +790,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_backup_by_hand_can_be_restored_and_the_window_lists_it() {
+        let (dir, _runtime, mut state) = state_with_hub("save");
+        state.ask_installation_change("Hub", Change::Save);
+        finish(&mut state);
+        let question = state.changes.confirm.take().unwrap();
+        state.start_installation_change(question.name, question.change);
+        finish(&mut state);
+        assert_eq!(state.restore_points("Hub")[0].reason, "Backed up by you");
+
+        state.open_restore_window("Hub");
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        for _ in 0..3 {
+            let _ = ctx.run(Default::default(), |ctx| {
+                state.draw_installation_change(ctx)
+            });
+        }
+        assert_eq!(state.changes.restore_open.as_deref(), Some("Hub"));
+        assert_eq!(state.installation_error, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_scan_asks_before_it_repairs_and_says_when_all_is_well() {
+        let (dir, _runtime, mut state) = state_with_hub("repair");
+        // `a.jar` is no jar and not listed.
+        let jar = state.installations[0].dir(&dir).join("mods/a.jar");
+        state.scan_for_repair("Hub");
+        finish(&mut state);
+        let question = state.changes.confirm.take().unwrap();
+        assert!(matches!(&question.change, Change::Repair(found) if found.len() == 1));
+        assert!(jar.is_file(), "only asked");
+
+        state.start_installation_change(question.name, question.change);
+        finish(&mut state);
+        assert!(!jar.exists());
+        assert_eq!(state.restore_points("Hub")[0].reason, "Before repairing");
+
+        state.scan_for_repair("Hub");
+        finish(&mut state);
+        assert!(state.changes.confirm.is_none());
+        let toast = &state.toasts.last().unwrap().message;
+        assert!(toast.contains("No problems found"), "{toast}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Clicking Update only asks; files change after the confirmation.
     #[test]
     fn a_planned_update_waits_for_the_user() {
@@ -668,7 +871,7 @@ mod tests {
     fn a_failure_is_shown_and_a_locked_installation_is_left_alone() {
         let (dir, _runtime, mut state) = state_with_hub("fail");
         let mut point = restore_point::create(&dir, "Hub", "x").unwrap();
-        let lock = restore_point::InstallationLock::acquire(&dir, "Hub").unwrap();
+        let lock = InstallationLock::acquire(&dir, "Hub").unwrap();
         state.start_installation_change("Hub".into(), Change::DeletePoint(point.clone()));
         assert!(state.changes.running.is_none());
         assert!(point.dir.exists());

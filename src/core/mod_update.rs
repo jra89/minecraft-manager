@@ -359,14 +359,10 @@ fn apply_staged(
     })
 }
 
-/// Undo a half-finished update. Both restore points are then of no use.
+/// Undo a half-finished update.
 fn roll_back(data_dir: &Path, name: &str, point: &RestorePoint, cause: UpdateError) -> UpdateError {
-    match restore_point::restore_locked(data_dir, name, &point.id, false) {
-        Ok(restored) => {
-            restore_point::remove_leftover(&restored.previous.dir);
-            restore_point::remove_leftover(&point.dir);
-            cause
-        }
+    match restore_point::roll_back(data_dir, name, point) {
+        Ok(()) => cause,
         Err(undo) => UpdateError::Unfinished {
             cause: Box::new(cause),
             undo,

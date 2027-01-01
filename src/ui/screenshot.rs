@@ -176,6 +176,7 @@ mod tests {
     use crate::ui::wizard::{Step, VersionRow, VersionsStatus, WizardState};
     use mc_manager::core::loader::Loader;
     use mc_manager::core::mod_update::{ModUpdate, UpdatePlan};
+    use mc_manager::core::repair::Problem;
     use mc_manager::core::restore_point;
     use mc_manager::llm::ChatMsg;
     use mc_manager::model::installation;
@@ -363,11 +364,27 @@ mod tests {
         shoot(&mut s, "09c_restore_points", &|s| {
             s.changes.confirm = None;
             s.refresh_installations();
+            s.open_restore_window("Friends Server");
         });
+        s.changes.restore_open = None;
         shoot(&mut s, "09d_go_back", &|s| {
             let (point, worlds) = (point.clone(), true);
             let change = Change::GoBack { point, worlds };
             s.changes.confirm = question(change, 4096);
+        });
+        shoot(&mut s, "09h_repair", &|s| {
+            let duplicate = |name: &str, keep: &str, remove: &str| Problem::Duplicate {
+                name: name.into(),
+                keep: keep.into(),
+                remove: vec![remove.into()],
+            };
+            let problems = vec![
+                duplicate("Deep Dungeon", "deepdungeon-1.1.jar", "deepdungeon-1.0.jar"),
+                Problem::Damaged {
+                    file: "cut-off.jar".into(),
+                },
+            ];
+            s.changes.confirm = question(Change::Repair(problems), 3 << 30);
         });
         shoot(&mut s, "09e_update", &|s| {
             let file = |name: &str| mc_manager::mods::catalog::CatalogVersionFile {
@@ -407,6 +424,9 @@ mod tests {
         s.low_disk = Default::default();
         shoot(&mut s, "09g_app_update", &|s| {
             crate::ui::app_update::tests::offer(s);
+        });
+        shoot(&mut s, "09i_app_update_dialog", &|s| {
+            crate::ui::app_update::tests::open_dialog(s);
         });
         s.app_update = Default::default();
         shoot(&mut s, "10_toasts", &|s| {

@@ -1975,20 +1975,6 @@ impl AppState {
         );
     }
 
-    /// Request a user-initiated backup of one installation (background;
-    /// the result arrives as a toast). Manual backups bypass the throttle
-    /// and the enabled flag — the user asked for one explicitly.
-    pub fn request_manual_backup(&mut self, name: &str) {
-        use mc_manager::core::backup as bk;
-        self.backups_in_flight += 1;
-        bk::spawn_manual_backup(
-            &self.runtime,
-            self.data_dir.clone(),
-            bk::ManualBackupTarget::One(name.to_string()),
-            Some(self.backup_events_tx.clone()),
-        );
-    }
-
     /// Request a user-initiated backup of every installation (background;
     /// the result arrives as a toast).
     pub fn request_backup_all(&mut self) {
@@ -1997,7 +1983,6 @@ impl AppState {
         bk::spawn_manual_backup(
             &self.runtime,
             self.data_dir.clone(),
-            bk::ManualBackupTarget::All,
             Some(self.backup_events_tx.clone()),
         );
     }
@@ -2493,6 +2478,7 @@ impl AppState {
         }
         self.top_bar(ctx);
         self.draw_low_disk(ctx);
+        self.draw_app_update_banner(ctx);
         self.nav(ctx);
         egui::CentralPanel::default()
             .frame(
@@ -4857,10 +4843,10 @@ done
     }
 
     #[test]
-    fn manual_backup_failure_surfaces_as_error_toast() {
+    fn backup_failure_surfaces_as_error_toast() {
         let dir = temp_data_dir();
         let mut state = test_state_live(dir.clone());
-        state.request_manual_backup("ghost");
+        state.request_auto_backup("ghost");
         let done = spin_backups(&mut state, |s| s.backups_in_flight == 0);
         assert!(done, "the backup task must finish within seconds");
         let toast = state.toasts.last().expect("a backup failure must toast");
