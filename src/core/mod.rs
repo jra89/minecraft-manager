@@ -21,6 +21,7 @@
 //! - [`mod_install`]: add/remove service for an installation's mods.
 //! - [`mod_update`]: updates mods together with the mods they need.
 //! - [`maven`]: readers for Maven version lists and poms.
+//! - [`players`]: finds who played an installation's worlds before.
 //! - [`restore_point`]: copies of an installation's mods, settings and worlds
 //!   to go back to when a change breaks it.
 //! - [`short_lived`]: whole-installation copies saved before the chat
@@ -44,6 +45,7 @@ pub mod maven;
 pub mod mod_install;
 pub mod mod_update;
 pub mod mojang;
+pub mod players;
 pub mod restore_point;
 pub mod server_files;
 pub mod server_process;

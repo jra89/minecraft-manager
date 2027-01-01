@@ -67,6 +67,9 @@ pub enum InstallationError {
     )]
     InvalidMemory(u32),
 
+    #[error("{0:?} is not a player name: use 1 to 16 letters, digits or _")]
+    InvalidPlayer(String),
+
     #[error("installation {0} already exists")]
     AlreadyExists(String),
 
@@ -212,6 +215,33 @@ pub struct Installation {
     /// server each (`None` = [`Installation::default_memory_gb`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_gb: Option<u32>,
+    /// Who the game is played as (`None` = a player made up from the
+    /// installation's name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player: Option<Player>,
+}
+
+/// A player identity. Worlds and mods recognize the player by the UUID.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Player {
+    pub name: String,
+    /// Lower-case, with dashes.
+    pub uuid: String,
+}
+
+impl Player {
+    /// Whether Minecraft accepts `name`.
+    pub fn is_valid_name(name: &str) -> bool {
+        let allowed = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        (1..=16).contains(&name.len()) && name.chars().all(allowed)
+    }
+
+    /// Whether `uuid` has the form `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx`.
+    pub fn is_valid_uuid(uuid: &str) -> bool {
+        let lengths = uuid.split('-').map(str::len);
+        lengths.eq([8, 4, 4, 4, 12]) && uuid.chars().all(|c| c == '-' || c.is_ascii_hexdigit())
+    }
 }
 
 /// A mod loader (or server platform) and its version, e.g. `forge 47.2.0`.
@@ -248,6 +278,7 @@ impl Installation {
             loader: None,
             imported_from: None,
             memory_gb: None,
+            player: None,
         }
     }
 
@@ -527,19 +558,25 @@ pub fn set_installation_version(
     Ok(installation)
 }
 
-/// Set how much memory (GB) an installation may use and save it; `None`
-/// goes back to the default. Applies from the next start.
-pub fn set_installation_memory(
+/// Set how much memory (GB) an installation may use and who it is played as;
+/// `None` goes back to the default. Applies from the next start.
+pub fn set_installation_options(
     data_dir: &Path,
     name: &str,
     memory_gb: Option<u32>,
+    player: Option<Player>,
 ) -> Result<Installation, InstallationError> {
     if let Some(gb) = memory_gb.filter(|gb| !MEMORY_GB_RANGE.contains(gb)) {
         return Err(InstallationError::InvalidMemory(gb));
     }
+    let invalid = |p: &&Player| !Player::is_valid_name(&p.name) || !Player::is_valid_uuid(&p.uuid);
+    if let Some(player) = player.as_ref().filter(invalid) {
+        return Err(InstallationError::InvalidPlayer(player.name.clone()));
+    }
     let mut installation = load_installation(data_dir, name)?;
-    if installation.memory_gb != memory_gb {
+    if installation.memory_gb != memory_gb || installation.player != player {
         installation.memory_gb = memory_gb;
+        installation.player = player;
         save_installation(data_dir, &mut installation)?;
     }
     Ok(installation)
@@ -673,27 +710,43 @@ mod tests {
     }
 
     #[test]
-    fn set_installation_memory_saves_resets_and_validates() {
+    fn set_installation_options_saves_resets_and_validates() {
         let dir = temp_data_dir();
         create_installation(&dir, "Test", "1.21.1", false).unwrap();
         let text = || fs::read_to_string(manifest_path(&installation_dir(&dir, "Test"))).unwrap();
         assert!(!text().contains("memoryGb"));
 
-        set_installation_memory(&dir, "Test", Some(8)).unwrap();
+        let player = Player {
+            name: "Karin".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+        };
+        set_installation_options(&dir, "Test", Some(8), Some(player.clone())).unwrap();
         assert!(text().contains("\"memoryGb\": 8"));
         for gb in [0, 65] {
             assert!(matches!(
-                set_installation_memory(&dir, "Test", Some(gb)),
+                set_installation_options(&dir, "Test", Some(gb), None),
                 Err(InstallationError::InvalidMemory(_))
             ));
         }
         let loaded = load_installation(&dir, "Test").unwrap();
         assert_eq!(loaded.memory_gb, Some(8));
+        assert_eq!(loaded.player, Some(player.clone()));
+        for (name, uuid) in [
+            ("", &*player.uuid),
+            ("No spaces", &player.uuid),
+            ("Ok", "1-2"),
+        ] {
+            let (name, uuid) = (name.to_string(), uuid.to_string());
+            assert!(matches!(
+                set_installation_options(&dir, "Test", None, Some(Player { name, uuid })),
+                Err(InstallationError::InvalidPlayer(_))
+            ));
+        }
 
-        set_installation_memory(&dir, "Test", None).unwrap();
-        assert!(!text().contains("memoryGb"));
+        set_installation_options(&dir, "Test", None, None).unwrap();
+        assert!(!text().contains("memoryGb") && !text().contains("player"));
         assert!(matches!(
-            set_installation_memory(&dir, "Missing", Some(8)),
+            set_installation_options(&dir, "Missing", Some(8), None),
             Err(InstallationError::NotFound(_))
         ));
         cleanup(&dir);

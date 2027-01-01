@@ -14,7 +14,6 @@ use mc_manager::core::mojang;
 use mc_manager::model::Installation;
 
 use super::installation_change::draw_restore_points;
-use super::installation_edit::InstallationEdit;
 use crate::app::{AppState, ClientStatus};
 use crate::theme;
 
@@ -615,9 +614,9 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
             }
             let edit = theme::BlockButton::new("Edit").show(ui);
             if edit.clicked() {
-                state.installation_edit = Some(InstallationEdit::new(inst));
+                state.edit_installation(inst);
             }
-            edit.on_hover_text("Choose how much memory (RAM) this installation may use");
+            edit.on_hover_text("Choose the memory (RAM) and who you play as");
             let open = theme::BlockButton::new(OPEN_FOLDER_LABEL).show(ui);
             let open_clicked = open.clicked();
             let dir = inst.dir(&state.data_dir);
@@ -922,6 +921,13 @@ fn draw_details(state: &mut AppState, ui: &mut Ui, inst: &Installation) {
                 text.push_str(" — not supported yet, starts as vanilla Minecraft");
             }
             ui.label(RichText::new(text).size(11.5).color(theme::TEXT_WEAK));
+        }
+        if let Some(player) = &inst.player {
+            ui.label(
+                RichText::new(format!("You play as {}", player.name))
+                    .size(11.5)
+                    .color(theme::TEXT_WEAK),
+            );
         }
         if let Some(from) = &inst.imported_from {
             ui.label(

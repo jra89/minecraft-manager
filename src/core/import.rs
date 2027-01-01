@@ -31,7 +31,7 @@ use serde::Serialize;
 use serde_json::Value;
 use thiserror::Error;
 
-use super::disk_space;
+use super::{disk_space, players};
 use crate::core::loader;
 use crate::model::installation::{
     self, Installation, InstallationError, ModEntry, ModLoader, ModSource, PackEntry, SERVER_SUBDIR,
@@ -2220,6 +2220,8 @@ pub fn copy_into(
         });
     }
     inst.imported_from = Some(scan.root.display().to_string());
+    // Stay the same player in the imported worlds.
+    inst.player = players::only_previous_player(data_dir, inst);
     installation::save_installation(data_dir, inst)?;
     progress(ImportProgress {
         files_done: files_total,
@@ -2509,6 +2511,15 @@ mod tests {
         write(&src.join("options.txt"), "fov:0.5\n");
         write(&src.join("resourcepacks/Pack.zip"), "zip");
         world(&src.join("saves/Survival"));
+        let uuid = "11111111-2222-4333-8444-555555555555";
+        write(
+            &src.join(format!("saves/Survival/playerdata/{uuid}.dat")),
+            "nbt",
+        );
+        write(
+            &src.join("usernamecache.json"),
+            &format!(r#"{{"{uuid}":"Karin"}}"#),
+        );
         write(&src.join("versions/1.20.1/1.20.1.jar"), "jar");
 
         let scan = scan_folder(&src).unwrap();
@@ -2556,6 +2567,8 @@ mod tests {
         assert_eq!(loaded.mods[0].project_name, "Just Enough Items");
         assert_eq!(loaded.mods[0].file, "jei.jar");
         assert_eq!(loaded.resourcepacks[0].file, "Pack.zip");
+        let player = loaded.player.as_ref().expect("the earlier player");
+        assert_eq!((&*player.name, &*player.uuid), ("Karin", uuid));
         assert_eq!(
             loaded.loader,
             Some(ModLoader {

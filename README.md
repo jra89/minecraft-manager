@@ -29,6 +29,14 @@ Talk to a local LLM in the Chat tab that can do all of it for you.
    much RAM the game and its dedicated server may each use. The default is
    2 GB, or 4 GB with a mod loader; large mod packs often need 6 to 8 GB.
 
+### Worlds you played with your Minecraft account
+
+MC Manager does not log in, so it makes up a player for each installation. In
+an imported world you would be a stranger, for example to your own MineColonies
+colony. An import therefore continues as the player it finds in your
+single-player worlds. If it finds several, or you imported before this was
+added, pick yourself under *Installations -> Edit -> Play as*.
+
 
 ## Development
 

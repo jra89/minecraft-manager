@@ -33,7 +33,7 @@ use super::java::{self, JavaDownloadProgress, JavaError, JavaManager, JavaProgre
 use super::loader::{LoaderError, Loaders};
 use super::mojang::{self, MojangClient, MojangError, VersionManifest};
 use super::restore_point;
-use crate::model::Installation;
+use crate::model::installation::{Installation, Player};
 use crate::mods::catalog::loader_label;
 
 /// Launcher brand passed to the game (`-Dminecraft.launcher.brand`).
@@ -156,6 +156,15 @@ pub struct LaunchContext {
 // ---------------------------------------------------------------------------
 // Offline identity
 // ---------------------------------------------------------------------------
+
+/// Who `installation` is played as: the chosen player, else one made up from
+/// its name.
+pub fn player_of(installation: &Installation) -> Player {
+    installation.player.clone().unwrap_or_else(|| Player {
+        name: offline_player_name(&installation.name),
+        uuid: offline_uuid(&installation.name),
+    })
+}
 
 /// Derive an offline player name from the installation name.
 ///
@@ -681,11 +690,12 @@ async fn build_launch_command_inner(
     }
 
     // 8. Argument lists with offline identity.
+    let player = player_of(installation);
     let ctx = LaunchContext {
         game_dir: game_dir.clone(),
         assets_root,
-        player_name: offline_player_name(&installation.name),
-        uuid: offline_uuid(&installation.name),
+        player_name: player.name,
+        uuid: player.uuid,
         max_heap_arg: installation.max_heap_arg(),
         classpath,
         natives,
@@ -1592,9 +1602,16 @@ mod tests {
         assert!(plan.args.contains(&"-Xmx2G".to_string()), "{joined}");
         let mut more = inst.clone();
         more.memory_gb = Some(8);
+        more.player = Some(Player {
+            name: "Karin".into(),
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+        });
         let args = build_launch_command(&data_dir, &more).await.unwrap().args;
         let heap: Vec<_> = args.iter().filter(|a| a.starts_with("-Xmx")).collect();
         assert_eq!(heap, ["-Xmx8G"], "the chosen memory");
+        let has = |pair: [&str; 2]| args.windows(2).any(|w| w == pair);
+        assert!(has(["--username", "Karin"]), "the chosen player");
+        assert!(has(["--uuid", "11111111-2222-4333-8444-555555555555"]));
 
         // Offline identity derived from the installation name.
         assert!(
